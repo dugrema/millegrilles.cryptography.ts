@@ -59,11 +59,14 @@ export class MessageSigningKey {
     key: Ed25519KeyPair;
     publicKey: string;
     certificate: CertificateWrapper;
+    // v2 independent X25519 encryption key (for encrypting to other users)
+    x25519PrivateKey?: Uint8Array;
 
-    constructor(key: Ed25519KeyPair, certificate: CertificateWrapper) {
+    constructor(key: Ed25519KeyPair, certificate: CertificateWrapper, x25519PrivateKey?: Uint8Array) {
         this.key = key;
         this.publicKey = encodeHex(key.public);
         this.certificate = certificate;
+        this.x25519PrivateKey = x25519PrivateKey;
     }
 
     async sign(value: Uint8Array) {
@@ -84,11 +87,31 @@ export class MessageSigningKey {
     getChain() {
         return this.certificate.pemChain;
     }
+
+    /** Returns the X25519 private key bytes for v2 encryption, or undefined if not available. */
+    getPrivateX25519(): Uint8Array | undefined {
+        return this.x25519PrivateKey;
+    }
 }
 
 export async function newMessageSigningKey(privateKey: Uint8Array, certificate: CertificateWrapper): Promise<MessageSigningKey> {
     let keypair = await generateKeypairEd5519(privateKey);
     return new MessageSigningKey(keypair, certificate)
+}
+
+export async function newMessageSigningKeyWithX25519(
+    privateKey: Uint8Array, certificate: CertificateWrapper, x25519PrivateKey: Uint8Array
+): Promise<MessageSigningKey> {
+    let keypair = await generateKeypairEd5519(privateKey);
+    return new MessageSigningKey(keypair, certificate, x25519PrivateKey);
+}
+
+export async function messageSigningKeyFromBytesWithX25519(
+    privateKey: Uint8Array, certificate: Array<string>, x25519PrivateKey: Uint8Array | undefined, caPem?: string
+): Promise<MessageSigningKey> {
+    let wrapper = new CertificateWrapper(certificate, caPem);
+    let keypair = await generateKeypairEd5519(privateKey);
+    return new MessageSigningKey(keypair, wrapper, x25519PrivateKey);
 }
 
 export async function loadSigningKeyFromPems(

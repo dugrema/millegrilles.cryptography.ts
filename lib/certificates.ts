@@ -28,6 +28,7 @@ import {
 import { decryptPrivateKeyPem, isEncryptedPrivateKeyPem } from "./pkcs8";
 import { MilleGrillesMessage } from "./messageStruct";
 import { verifyMessageSignature } from "./ed25519";
+import { generateX25519KeyPair } from "./x25519";
 
 export { isEncryptedPrivateKeyPem };
 
@@ -38,6 +39,7 @@ const OID_DOMAINS = "1.2.3.4.2";
 const OID_USERID = "1.2.3.4.3";
 const OID_ADMIN_GRANTS = "1.2.3.4.4";
 const OID_DOMAIN_GRANTS = "1.2.3.4.5";
+const OID_ENCRYPTION_KEY = "1.2.3.4.7";
 
 export const OIDS = {
   OID_EXCHANGES,
@@ -46,6 +48,7 @@ export const OIDS = {
   OID_USERID,
   OID_ADMIN_GRANTS,
   OID_DOMAIN_GRANTS,
+  OID_ENCRYPTION_KEY,
 };
 
 // Clock-skew tolerance when checking certificate validity periods (notBefore /
@@ -227,6 +230,9 @@ export type MilleGrillesCertificateExtensions = {
   commonName?: string;
   adminGrants?: string[];
   domainGrants?: string[];
+  /// X25519 public key for encryption (independent key, not derived from Ed25519).
+  /// Format: [version: 1 byte][x25519_public: 32 bytes]
+  encryptionKeyX25519?: Uint8Array;
 };
 
 /**
@@ -304,6 +310,14 @@ export class CertificateWrapper {
     const cnField = subject.getField("CN")[0];
     return cnField ?? "";
   }
+
+  /**
+   * Get the independent X25519 public key from the certificate extension.
+   * Returns undefined for legacy certificates (without the extension).
+   */
+  getX25519EncryptionKey(): Uint8Array | undefined {
+    return this.extensions?.encryptionKeyX25519;
+  }
 }
 
 /**
@@ -326,6 +340,10 @@ function extractMillegrillesExtensions(
   const domainGrants = readExtensionListValue(
     certificate.getExtension(OID_DOMAIN_GRANTS),
   );
+  // Parse X25519 encryption key extension: [version: 1 byte][x25519_public: 32 bytes]
+  const encryptionKeyX25519 = readX25519EncryptionKey(
+    certificate.getExtension(OID_ENCRYPTION_KEY),
+  );
 
   // Make availble for times when the certificate is transferred as a proxy (comlink).
   const commonName = certificate.subjectName.getField("CN")[0];
@@ -338,6 +356,7 @@ function extractMillegrillesExtensions(
     adminGrants,
     domainGrants,
     commonName,
+    encryptionKeyX25519,
   };
 
   return extensions;
@@ -352,6 +371,22 @@ function readExtensionListValue(extension: Extension | null) {
 function readExtensionValue(extension: Extension | null) {
   if (!extension) return undefined;
   return new TextDecoder().decode(extension.value);
+}
+
+/**
+ * Read the X25519 encryption key from a certificate extension.
+ * Format: [version: 1 byte][x25519_public: 32 bytes]
+ * @param extension
+ * @returns X25519 public key bytes (32 bytes) or undefined
+ */
+function readX25519EncryptionKey(extension: Extension | null): Uint8Array | undefined {
+  if (!extension) return undefined;
+  const value = new Uint8Array(extension.value);
+  // Expect [version: 1 byte][x25519_public: 32 bytes] = 33 bytes
+  if (value.length === 33 && value[0] === 1) {
+    return value.slice(1);
+  }
+  return undefined;
 }
 
 export function wrapperFromPems(
@@ -524,7 +559,7 @@ export function savePrivateKeyEd25519(
   // From : https://github.com/PeculiarVentures/asn1-schema/issues/82
 
   const algorithm = new AlgorithmIdentifier({
-    algorithm: "1.3.101.112",
+    algorithm: "1.3.101.112",  // Ed25519 OID
   });
 
   // CurvePrivateKey ::= OCTET STRING
@@ -541,6 +576,31 @@ export function savePrivateKeyEd25519(
 
   let pemList = [KEY_BEGIN, keyBase64, KEY_END];
   return pemList.join("\n");
+}
+
+/**
+ * Encode a raw X25519 private key (32 bytes) as an unencrypted PKCS#8 PEM.
+ * X25519 OID: 1.3.101.110 (RFC 8410).
+ */
+function x25519ToPkcs8Pem(key: Uint8Array): string {
+  if (key.length != 32)
+    throw new Error("The X25519 private key must be 32 bytes in length");
+
+  const algorithm = new AlgorithmIdentifier({
+    algorithm: "1.3.101.110",  // X25519 OID
+  });
+
+  const curvePrivateKey = new OctetString(key.length);
+  const privView = new Uint8Array(curvePrivateKey.buffer);
+  privView.set(key);
+
+  const pkcs8 = new PrivateKeyInfoPkcs8({
+    privateKeyAlgorithm: algorithm,
+    privateKey: new PrivateKeyPkcs8(AsnConvert.serialize(curvePrivateKey)),
+  });
+  const keyBase64 = encodeBase64(new Uint8Array(AsnConvert.serialize(pkcs8)));
+
+  return [KEY_BEGIN, keyBase64, KEY_END].join("\n");
 }
 
 export class CertificateCache {
@@ -711,6 +771,10 @@ export type GenerateCsrResult = {
   privateKey: Uint8Array;
   publicKey: Uint8Array;
   keys: CryptoKeyPair;
+  /// X25519 keypair for encryption (independent from Ed25519 identity key).
+  x25519PrivateKey: Uint8Array;
+  x25519PrivateKeyPem: string;
+  x25519PublicKey: Uint8Array;
 };
 
 /**
@@ -722,11 +786,17 @@ export async function generateCsr(
   username: string,
   userId?: string,
 ): Promise<GenerateCsrResult> {
-  // Generate new keypair
+  // Generate new Ed25519 keypair (identity/signing)
   const keys = await crypto.subtle.generateKey("Ed25519", true, [
     "sign",
     "verify",
   ]);
+
+  // Generate independent X25519 keypair (encryption only, not derived from Ed25519)
+  const x25519Keypair = await generateX25519KeyPair();
+  const x25519PrivBytes = x25519Keypair.privateKey;  // libsodium crypto_kx returns Uint8Array
+  const x25519PubBytes = x25519Keypair.publicKey;    // 32 bytes raw
+  const x25519PrivateKeyPem = x25519ToPkcs8Pem(x25519PrivBytes);
 
   // Add extensions including userId when provided.
   let extensions: Array<Extension> = [
@@ -742,6 +812,11 @@ export async function generateCsr(
     );
     extensions.push(userIdExtension);
   }
+  // Add independent X25519 encryption key extension: [version: 1 byte][x25519_public: 32 bytes]
+  const x25519ExtValue = new Uint8Array(33);
+  x25519ExtValue[0] = 1;  // version
+  x25519ExtValue.set(x25519PubBytes, 1);
+  extensions.push(new Extension(OID_ENCRYPTION_KEY, false, x25519ExtValue));
 
   // Generate new CSR
   const csr = await Pkcs10CertificateRequestGenerator.create({
@@ -766,6 +841,9 @@ export async function generateCsr(
     privateKey: extractEd25519Seed(pkcs8Der),
     publicKey,
     keys,
+    x25519PrivateKey: x25519PrivBytes,
+    x25519PrivateKeyPem,
+    x25519PublicKey: x25519PubBytes,
   };
 }
 
