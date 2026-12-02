@@ -1,6 +1,7 @@
 import "reflect-metadata";
 
 export * as certificates from "./certificates";
+export * as cleEntree from "./cleEntree";
 export * as digest from "./digest";
 export * as ed25519 from "./ed25519";
 export * as encryptionMgs4 from "./encryption.mgs4";
