@@ -27,6 +27,7 @@ import _sodium from 'libsodium-wrappers';
 import { digest } from './digest';
 import { encodeBase64Url, decodeBase64Url } from './multiencoding';
 import { encryptChacha20Poly1305, decryptChacha20Poly1305, concatBuffers } from './encryption';
+import { getRandom } from './random';
 
 export const CLE_ENTREE_VERSION = 2;
 export const SIGNATURE_PREFIX = 'mg-key-';
@@ -41,7 +42,7 @@ export type CleEntreeV2 = {
     domaines: string[];
     ephPub: string;     // base64url classical ephemeral public key (32B X25519, 56B X448)
     ephAlgo: string;    // "x25519" | "x448"
-    nonce: string;      // base64url 12-byte ChaCha20-Poly1305 nonce (prefix of KDF hash)
+    nonce: string;      // base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG, D-004)
     ct: string;         // base64url ChaCha20-Poly1305 ciphertext + tag
     pqcPub?: string;    // hybrid only: base64url ML-KEM ciphertext
     pqcAlgo?: string;   // hybrid only: "mlkem-512" | "mlkem-768" | "mlkem-1024"
@@ -107,12 +108,12 @@ export async function verifierKeyId(
 // KDF (§9.1, D-004)
 // ---------------------------------------------------------------------------
 
-/** Classical KDF: `blake2s-256(shared || ephPub)` -> (chacha_key, nonce). */
+/** Classical KDF: `blake2s-256(shared || ephPub)` -> key (nonce is random, D-004). */
 export async function kdfClassique(shared: Uint8Array, ephPub: Uint8Array):
-    Promise<{ key: Uint8Array, nonce: Uint8Array }> {
+    Promise<Uint8Array> {
     const buf = concatBuffers([shared, ephPub]);
     const h = await digest(buf, { digestName: 'blake2s-256', encoding: 'bytes' }) as Uint8Array;
-    return { key: h, nonce: h.slice(0, TAILLE_NONCE) };
+    return h;
 }
 
 // ---------------------------------------------------------------------------
@@ -146,8 +147,9 @@ export async function chiffrerCleSecreteV2(
     // 4. Sign the payload -> keyId.
     const keyid = await calculerKeyId(senderEd25519PrivSeed, domaines, ephPubRaw);
 
-    // 5. KDF + 6. Encrypt.
-    const { key, nonce } = await kdfClassique(shared, ephPubRaw);
+    // 5. KDF (key only) + 6. Random nonce + 7. Encrypt.
+    const key = await kdfClassique(shared, ephPubRaw);
+    const nonce = getRandom(TAILLE_NONCE); // Random nonce (D-004)
     const ct = await encryptChacha20Poly1305(cleSecrete, nonce, key);
 
     // 7. Entry dict.
@@ -188,12 +190,9 @@ export async function dechiffrerCleSecreteV2(
 
     if (nonce.length !== TAILLE_NONCE) throw new Error('cleEntree: taille nonce invalide (12 octets attendus)');
 
-    // 2. ECDH + KDF.
+    // 2. ECDH + KDF (key only — nonce is random, used as-is from entry, D-004).
     const shared = new Uint8Array(sodium.crypto_scalarmult(recipientXPriv, ephPubRaw));
-    const { key, nonce: expectedNonce } = await kdfClassique(shared, ephPubRaw);
-    if (_sodium.to_base64(nonce) !== _sodium.to_base64(expectedNonce)) {
-        throw new Error('cleEntree: nonce ne correspond pas au KDF');
-    }
+    const key = await kdfClassique(shared, ephPubRaw);
 
     // 3. Decrypt.
     const plaintext = await decryptChacha20Poly1305(ct, nonce, key);

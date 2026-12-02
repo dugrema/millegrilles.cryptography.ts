@@ -144,7 +144,7 @@ Convenient helpers for multibase / multihash encoding/decoding.
 Secure random byte generation using `crypto.getRandomValues` / `libsodium`.
 
 ```ts
-export function randomBytes(length: number): Uint8Array;
+export function getRandom(byteLen: number): Uint8Array;
 ```
 
 *See `lib/random.ts`.*
@@ -188,12 +188,12 @@ see `docs/migration-notes.md`.
 ## Examples
 
 ```ts
-import { randomBytes } from 'millegrilles.cryptographie/random';
+import { getRandom } from 'millegrilles.cryptographie/random';
 import { generateKeypairEd5519, signMessage, verifyMessageSignature } from 'millegrilles.cryptographie/ed25519';
 import { encryptChacha20Poly1305, decryptChacha20Poly1305 } from 'millegrilles.cryptographie/encryption';
 
 // 1. Key generation
-const seed = randomBytes(32);
+const seed = getRandom(32);
 const { private, public } = await generateKeypairEd5519(seed);
 
 // 2. Sign a message
@@ -205,7 +205,7 @@ const valid = await verifyMessageSignature(public, payload, signature);
 console.log('Signature valid', valid);
 
 // 4. Encrypt
-const nonce = randomBytes(12);
+const nonce = getRandom(12);
 const plaintext = new TextEncoder().encode('Secret data');
 const ciphertext = await encryptChacha20Poly1305(plaintext, nonce, public);
 

@@ -20,7 +20,6 @@ const V = {
     keyidB64url: 'ntJbVdRZr09cNCIYvRfwrdQAxk1wXCIbve-CV5Z92R6tjLFyTRYKpDLhR1n3ls9h2jNQ172U1Kr0qZgwVb4FBA',
     kdfSharedHex: 'c3'.repeat(32),
     kdfKeyHex: '43e4622b0b8f539fa8714fca63046fe3046611cdc65d0469f030c74637cc4f5d',
-    kdfNonceHex: '43e4622b0b8f539fa8714fca',
     backupPubHex: 'ab'.repeat(56),
     backupKeyId: 'Jnh3uO2_ug6U0dbd9qLKsg',
 };
@@ -44,10 +43,9 @@ describe('cleEntree — deterministic cross-language vectors (Rust parity)', () 
         expect(encodeBase64Url(keyid)).toBe(V.keyidB64url);
     });
 
-    test('kdfClassique matches Rust (key = full hash, nonce = hash[0:12])', async () => {
-        const { key, nonce } = await kdfClassique(decodeHex(V.kdfSharedHex), decodeHex(V.ephPubHex));
+    test('kdfClassique matches Rust (key = full hash, nonce is no longer derived, D-004)', async () => {
+        const key = await kdfClassique(decodeHex(V.kdfSharedHex), decodeHex(V.ephPubHex));
         expect(encodeHex(key)).toBe(V.kdfKeyHex);
-        expect(encodeHex(nonce)).toBe(V.kdfNonceHex);
     });
 
     test('calculerBackupKeyId matches Rust (22 chars)', async () => {
