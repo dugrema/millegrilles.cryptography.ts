@@ -5,8 +5,44 @@ import { digest } from "./digest";
 import { baseDecode } from "./multiencoding";
 import { multiencoding } from '.';
 import { decryptEd25519, secretFromEd25519PrivateX25519Peer } from './x25519';
+import { CleEntreeV2, chiffrerCleSecreteV2 } from './cleEntree';
 
 const CURRENT_VERSION = 1;
+
+/** MQ routing action for V2 key registration (Rust: `COMMANDE_AJOUTER_CLE_DOMAINES_V2`). */
+export const ACTION_AJOUTER_CLE_DOMAINES_V2 = "ajouterCleDomainesV2";
+
+/**
+ * V2 key registration command wire format (`CommandeAjouterCleDomaineV2`, serde
+ * camelCase — `millegrilles_common_rust::v3::models`). Identical to a
+ * {@link CleEntreeV2}: the client wraps the symmetric key to the KeyMaster
+ * certificate X-Key (OID 1.2.3.4.7) and signs the `keyId` with the sender's
+ * Ed25519 seed over `blake2s-256("mg-key-" || json(domaines) || encPub)`.
+ *
+ * Sent as a routed Command message with
+ * `{domaine: "MaitreDesCles", action: ACTION_AJOUTER_CLE_DOMAINES_V2}`.
+ */
+export type CommandeAjouterCleDomainesV2 = CleEntreeV2;
+
+/**
+ * Build the V2 registration command for a symmetric key.
+ *
+ * @param cleSecrete 32-byte symmetric (content) key to register.
+ * @param domaines Domains the key grants access to (signed payload).
+ * @param keymasterXPub KeyMaster certificate X-Key public key (32 bytes,
+ *        certificate extension OID 1.2.3.4.7 — `getX25519EncryptionKey()`).
+ * @param senderEd25519PrivSeed Sender's 32-byte Ed25519 private seed — must
+ *        match the certificate signing the command message (KeyMaster verifies
+ *        the keyId against the sender certificate Ed25519 public key).
+ */
+export async function construireCommandeAjouterCleDomainesV2(
+    cleSecrete: Uint8Array,
+    domaines: string[],
+    keymasterXPub: Uint8Array,
+    senderEd25519PrivSeed: Uint8Array,
+): Promise<CommandeAjouterCleDomainesV2> {
+    return await chiffrerCleSecreteV2(cleSecrete, keymasterXPub, senderEd25519PrivSeed, domaines);
+}
 
 export class DomainSignature {
     domaines: string[];
