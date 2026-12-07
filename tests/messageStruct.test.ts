@@ -1,8 +1,15 @@
 import "reflect-metadata";
 import stringify from 'json-stable-stringify';
+import pako from 'pako';
 import { loadPrivateKeyEd25519, wrapperFromPems } from '../lib/certificates';
-import { newMessageSigningKey } from '../lib/ed25519';
+import { generateKeypairEd5519, newMessageSigningKey, newMessageSigningKeyWithX25519 } from '../lib/ed25519';
 import { MessageKind, createRoutedMessage, MilleGrillesMessage, Routage, createResponse, createEncryptedResponse, createEncryptedCommand, parseMessage } from '../lib/messageStruct'
+import { chiffrerCleSecreteV2 } from '../lib/cleEntree';
+import { getMgs4CipherWithSecret } from '../lib/encryption.mgs4';
+import { generateX25519KeyPair } from '../lib/x25519';
+import { getRandom } from '../lib/random';
+import { encodeBase64Nopad } from '../lib/multiencoding';
+import { concatBuffers } from '../lib/encryption';
 
 const PRIVATE_KEY = new Uint8Array(Buffer.from('0123456789012345678901234567890123456789012345678901234567890123', 'hex'));
 const CERTIFICATE_1 = [
@@ -257,6 +264,65 @@ describe("MilleGrillesMessage constructor validation (#18)", () => {
         expect(() => parseMessage('{"estampille": 1721592075, "kind": 1}')).toThrow(
             "contenu must be a non-empty string",
         );
+    });
+});
+
+describe("V2 key entry decryption (D-027 receiver)", () => {
+    // Simulates a KeyMaster-style encrypted response where the cles map value
+    // is a V2 cle_entree JSON entry (wrapped to the recipient's X25519 key)
+    // instead of the legacy base64 Ed→X blob.
+    async function buildV2Response() {
+        let senderWrapper = wrapperFromPems(CERTIFICATE_1, MILLEGRILLE_CERT);
+        let senderSeed = getRandom(32);
+        let senderSigningKey = await newMessageSigningKey(senderSeed, senderWrapper);
+
+        // Recipient: Ed25519 signing key + independent X25519 private key (as stored in IDB)
+        let recipientSeed = getRandom(32);
+        let recipientX = await generateX25519KeyPair();
+        let recipientSigningKey = await newMessageSigningKeyWithX25519(recipientSeed, senderWrapper, recipientX.privateKey);
+
+        // Content key + mgs4 stream (mirrors createEncryptedResponse)
+        let content = {value: "V2 content", n: 42};
+        let secret = getRandom(32);
+        let cipher = await getMgs4CipherWithSecret(secret);
+        let contentBytes = pako.deflate(new TextEncoder().encode(stringify(content)));
+        let outputBuffers = [await cipher.update(contentBytes), await cipher.finalize()].filter((b): b is Uint8Array => !!b);
+        let contenu = encodeBase64Nopad(concatBuffers(outputBuffers));
+
+        // V2 entry wrapping the secret to the recipient's X25519 key.
+        // domaines: [] matches the Rust response path (domaines_chiffrage unset).
+        let entry = await chiffrerCleSecreteV2(secret, recipientX.publicKey, senderSeed, []);
+
+        let message = new MilleGrillesMessage(1721592075, MessageKind.EncryptedResponse, contenu);
+        message.dechiffrage = {
+            cles: { [recipientSigningKey.publicKey]: JSON.stringify(entry) },
+            format: 'mgs4',
+            nonce: encodeBase64Nopad(cipher.header),
+        };
+        await message.sign(senderSigningKey);
+
+        return { message, recipientSigningKey, content };
+    }
+
+    test('decrypts a V2 key entry with the X25519 private key', async () => {
+        let { message, recipientSigningKey, content } = await buildV2Response();
+        let cleartextContent = await message.getContent(recipientSigningKey);
+        expect(cleartextContent).toStrictEqual(content);
+    });
+
+    test('V2 entry without X25519 private key is refused', async () => {
+        let { message, recipientSigningKey } = await buildV2Response();
+        // Rebuild the same Ed25519 key (seed = first 32 bytes of the expanded
+        // private key) but without the X25519 component — simulates a legacy IDB
+        // entry. The cles lookup still matches (same fingerprint), so decryption
+        // reaches the V2 branch and must refuse for lack of an X25519 private key.
+        let legacyKey = await newMessageSigningKey(
+            recipientSigningKey.key.private.slice(0, 32),
+            recipientSigningKey.certificate,
+        );
+        expect(legacyKey.publicKey).toBe(recipientSigningKey.publicKey);
+        expect(legacyKey.x25519PrivateKey).toBeUndefined();
+        await expect(message.getContent(legacyKey)).rejects.toThrow(/no X25519 private key/);
     });
 });
 

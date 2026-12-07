@@ -9,6 +9,7 @@ import { decryptEd25519, encryptEd25519, secretFromEd25519 } from './x25519';
 import { decodeBase64Nopad, decodeHex, encodeBase64Nopad, encodeHex } from './multiencoding';
 import { DomainSignature } from './keymaster';
 import { concatBuffers } from './encryption';
+import { CleEntreeV2, dechiffrerCleSecreteV2 } from './cleEntree';
 
 export enum MessageKind {
     Document = 0,
@@ -96,7 +97,7 @@ export class MilleGrillesMessage {
         if(!decryptionKey) throw new Error("The message is encrypted. The decryption key must be provided.");
         if(!this.dechiffrage) throw new Error("The message is encrypted but is missing the decryption information.");
 
-        let decryptedContent = await decryptMessageContent(decryptionKey, this.kind, this.dechiffrage, this.contenu, true);
+        let decryptedContent = await decryptMessageContent(decryptionKey, this.kind, this.dechiffrage, this.contenu, true, this.pubkey);
 
         // Decompress
         return JSON.parse(decryptedContent);
@@ -314,7 +315,8 @@ export async function createEncryptedCommand(
 }
 
 async function decryptMessageContent(
-    decryptionKey: MessageSigningKey, kind: MessageKind, decryption: MessageDecryption, content: string, compressed?: boolean
+    decryptionKey: MessageSigningKey, kind: MessageKind, decryption: MessageDecryption, content: string, compressed?: boolean,
+    senderPubkey?: string,
 ): Promise<string> {
     let pubId = decryptionKey.publicKey;
     const encryptedKey = decryption.cles?.[pubId];
@@ -322,10 +324,22 @@ async function decryptMessageContent(
     if(!decryption.nonce) throw new Error("nonce missing");
     const headerBytes = decodeBase64Nopad(decryption.nonce);
 
-    let privateKey = decryptionKey.key.private.slice(0, 32);  // The key has the private + public components.
-
-    // Get the secret key
-    let secretKey = await decryptEd25519(encryptedKey, privateKey);
+    let secretKey: Uint8Array;
+    if(encryptedKey.trimStart().startsWith('{')) {
+        // V2 cle_entree JSON entry (D-027): the content key was wrapped to the
+        // recipient's dedicated X25519 key (certificate extension OID 1.2.3.4.7).
+        // Discrimination on the leading '{' mirrors the Rust receiver
+        // (chiffrage_cles.rs: base64 legacy blob vs JSON entry).
+        const x25519Private = decryptionKey.getPrivateX25519();
+        if(!x25519Private) throw new Error("Message uses a V2 key entry but the decryption key has no X25519 private key");
+        if(!senderPubkey) throw new Error("V2 key entry requires the sender public key for keyId verification");
+        const entry: CleEntreeV2 = JSON.parse(encryptedKey);
+        secretKey = await dechiffrerCleSecreteV2(entry, x25519Private, decodeHex(senderPubkey));
+    } else {
+        // Legacy V1 wrap: Ed→X conversion with the Ed25519 key (D-026 compatibility).
+        let privateKey = decryptionKey.key.private.slice(0, 32);  // The key has the private + public components.
+        secretKey = await decryptEd25519(encryptedKey, privateKey);
+    }
 
     let decipher = await getMgs4Decipher(secretKey, headerBytes);
     let contentBytes = decodeBase64Nopad(content);
