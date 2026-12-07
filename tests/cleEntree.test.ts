@@ -78,8 +78,8 @@ describe('cleEntree — round-trip and security', () => {
 
         const entry = await chiffrerCleSecreteV2(cle, recipient.pub, sender.seed, V.domaines);
         expect(entry.version).toBe(CLE_ENTREE_VERSION);
-        expect(entry.ephAlgo).toBe('x25519');
-        expect(entry.pqcPub).toBeUndefined();
+        expect(entry.encAlgo).toBe('x25519');
+        expect(entry.pqcEncPub).toBeUndefined();
         expect(estHybride(entry)).toBe(false);
         expect(entry.keyId.length).toBe(86);  // 64 bytes base64url no-pad
 
@@ -97,13 +97,13 @@ describe('cleEntree — round-trip and security', () => {
         await expect(dechiffrerCleSecreteV2(entry, recipient.priv, sender.pub)).rejects.toThrow('signature keyId invalide');
     });
 
-    test('tampering with ephPub breaks keyId verification', async () => {
+    test('tampering with encPub breaks keyId verification', async () => {
         const sender = await ed25519Keypair();
         const recipient = await x25519Keypair();
         const cle = new Uint8Array(32).fill(0x00);
 
         const entry = await chiffrerCleSecreteV2(cle, recipient.pub, sender.seed, V.domaines);
-        entry.ephPub = encodeBase64Url(new Uint8Array(32));
+        entry.encPub = encodeBase64Url(new Uint8Array(32));
         await expect(dechiffrerCleSecreteV2(entry, recipient.priv, sender.pub)).rejects.toThrow('signature keyId invalide');
     });
 
@@ -117,13 +117,13 @@ describe('cleEntree — round-trip and security', () => {
         await expect(dechiffrerCleSecreteV2(entry, recipient.priv, other.pub)).rejects.toThrow('signature keyId invalide');
     });
 
-    test('JSON wire has no pqcPub for classical entries and round-trips', async () => {
+    test('JSON wire has no pqcEncPub for classical entries and round-trips', async () => {
         const sender = await ed25519Keypair();
         const recipient = await x25519Keypair();
         const cle = new Uint8Array(32).fill(0x42);
         const entry = await chiffrerCleSecreteV2(cle, recipient.pub, sender.seed, V.domaines);
         const json = JSON.stringify(entry);
-        expect(json).not.toContain('pqcPub');
+        expect(json).not.toContain('pqcEncPub');
         const parsed: CleEntreeV2 = JSON.parse(json);
         const dec = await dechiffrerCleSecreteV2(parsed, recipient.priv, sender.pub);
         expect(dec).toEqual(cle);

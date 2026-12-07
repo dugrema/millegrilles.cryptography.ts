@@ -35,21 +35,27 @@ export const TAILLE_CLE_SECRETE = 32;
 export const TAILLE_NONCE = 12;
 export const TAILLE_KEYID = 64;
 
-/** Unified V2 key entry, classical or hybrid. Field names match the wire format. */
+/**
+ * Unified V2 key entry, classical or hybrid. Field names match the Rust wire
+ * format exactly (`millegrilles_cryptographie::cle_entree::CleEntreeV2` serde
+ * field names): `encPub` / `encAlgo` / `pqcEncPub` / `pqcEncAlgo`. The V2
+ * registration command (`CommandeAjouterCleDomaineV2`, camelCase) carries the
+ * same fields plus `version`.
+ */
 export type CleEntreeV2 = {
-    keyId: string;      // base64url 64-byte Ed25519 signature (also the key identifier)
+    keyId: string;       // base64url 64-byte Ed25519 signature (also the key identifier)
     version: number;
     domaines: string[];
-    ephPub: string;     // base64url classical ephemeral public key (32B X25519, 56B X448)
-    ephAlgo: string;    // "x25519" | "x448"
-    nonce: string;      // base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG, D-004)
-    ct: string;         // base64url ChaCha20-Poly1305 ciphertext + tag
-    pqcPub?: string;    // hybrid only: base64url ML-KEM ciphertext
-    pqcAlgo?: string;   // hybrid only: "mlkem-512" | "mlkem-768" | "mlkem-1024"
+    encPub: string;      // base64url classical ephemeral public key (32B X25519, 56B X448)
+    encAlgo: string;     // "x25519" | "x448"
+    nonce: string;       // base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG, D-004)
+    ct: string;          // base64url ChaCha20-Poly1305 ciphertext + tag
+    pqcEncPub?: string;  // hybrid only: base64url ML-KEM ciphertext
+    pqcEncAlgo?: string; // hybrid only: "mlkem-512" | "mlkem-768" | "mlkem-1024"
 };
 
 export function estHybride(entry: CleEntreeV2): boolean {
-    return entry.pqcPub !== undefined && entry.pqcAlgo !== undefined;
+    return entry.pqcEncPub !== undefined && entry.pqcEncAlgo !== undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +129,7 @@ export async function kdfClassique(shared: Uint8Array, ephPub: Uint8Array):
 /**
  * Encrypt a 32-byte secret to a recipient's independent X25519 public key.
  * `recipientXPub` is the raw 32-byte key extracted from certificate extension
- * OID 1.2.3.4.6 (§7.2). Produces a classical-only entry (no pqcPub).
+ * OID 1.2.3.4.7 (X-Key, §7.2). Produces a classical-only entry (no pqcEncPub).
  */
 export async function chiffrerCleSecreteV2(
     cleSecrete: Uint8Array,
@@ -157,8 +163,8 @@ export async function chiffrerCleSecreteV2(
         keyId: encodeBase64Url(keyid),
         version: CLE_ENTREE_VERSION,
         domaines: [...domaines],
-        ephPub: encodeBase64Url(ephPubRaw),
-        ephAlgo: 'x25519',
+        encPub: encodeBase64Url(ephPubRaw),
+        encAlgo: 'x25519',
         nonce: encodeBase64Url(nonce),
         ct: encodeBase64Url(ct),
     };
@@ -179,9 +185,9 @@ export async function dechiffrerCleSecreteV2(
 
     if (entry.version !== CLE_ENTREE_VERSION) throw new Error('cleEntree: version d\'entree de cle inattendue');
     if (estHybride(entry)) throw new Error('cleEntree: entree hybride — dechiffrerCleSecreteV2 n\'est pas supporte');
-    if (entry.ephAlgo !== 'x25519') throw new Error('cleEntree: algorithme ephemere inconnu');
+    if (entry.encAlgo !== 'x25519') throw new Error('cleEntree: algorithme ephemere inconnu');
 
-    const ephPubRaw = decodeBase64Url(entry.ephPub);
+    const ephPubRaw = decodeBase64Url(entry.encPub);
     const nonce = decodeBase64Url(entry.nonce);
     const ct = decodeBase64Url(entry.ct);
 
