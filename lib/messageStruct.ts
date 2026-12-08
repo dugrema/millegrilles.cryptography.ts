@@ -30,6 +30,10 @@ export type PreMigration = {};
 export type MessageDecryption = {
     cle_id?: string,
     cles?: Record<string, string>,
+    /// Structured V2 key entries (structfix §3.1, D-027/D-033): fingerprint
+    /// (hex pubkey) -> cle_entree object. The provenance map is the
+    /// legacy/V2 discriminator — V2 entries never live in `cles`.
+    clesV2?: Record<string, CleEntreeV2>,
     format: string,
     hachage?: string,
     header?: string,
@@ -319,26 +323,38 @@ async function decryptMessageContent(
     senderPubkey?: string,
 ): Promise<string> {
     let pubId = decryptionKey.publicKey;
-    const encryptedKey = decryption.cles?.[pubId];
-    if(!encryptedKey) throw new Error("No matching key found to decrypt message");
     if(!decryption.nonce) throw new Error("nonce missing");
     const headerBytes = decodeBase64Nopad(decryption.nonce);
 
     let secretKey: Uint8Array;
-    if(encryptedKey.trimStart().startsWith('{')) {
-        // V2 cle_entree JSON entry (D-027): the content key was wrapped to the
-        // recipient's dedicated X25519 key (certificate extension OID 1.2.3.4.7).
-        // Discrimination on the leading '{' mirrors the Rust receiver
-        // (chiffrage_cles.rs: base64 legacy blob vs JSON entry).
+    // Structured V2 entries take priority (clesV2 map) — structfix §3.1: la map
+    // de provenance est le discriminateur. Le wrap V1 dual-use étant désactivé
+    // côté émetteur (Rust chiffrer_cles_v2), les messages récents ne portent
+    // des entrées que dans clesV2 pour les destinataires avec X-Key.
+    const v2Entry = decryption.clesV2?.[pubId];
+    if(v2Entry) {
         const x25519Private = decryptionKey.getPrivateX25519();
         if(!x25519Private) throw new Error("Message uses a V2 key entry but the decryption key has no X25519 private key");
         if(!senderPubkey) throw new Error("V2 key entry requires the sender public key for keyId verification");
-        const entry: CleEntreeV2 = JSON.parse(encryptedKey);
-        secretKey = await dechiffrerCleSecreteV2(entry, x25519Private, decodeHex(senderPubkey));
+        secretKey = await dechiffrerCleSecreteV2(v2Entry, x25519Private, decodeHex(senderPubkey));
     } else {
-        // Legacy V1 wrap: Ed→X conversion with the Ed25519 key (D-026 compatibility).
-        let privateKey = decryptionKey.key.private.slice(0, 32);  // The key has the private + public components.
-        secretKey = await decryptEd25519(encryptedKey, privateKey);
+        const encryptedKey = decryption.cles?.[pubId];
+        if(!encryptedKey) throw new Error("No matching key found to decrypt message");
+        if(encryptedKey.trimStart().startsWith('{')) {
+            // Format intermédiaire de dev (pré-structfix): entrée V2 sérialisée
+            // en JSON-string dans la map legacy cles. Conservé pour lire les
+            // anciens messages; le fil actuel utilise la map clesV2 (objet).
+            const x25519Private = decryptionKey.getPrivateX25519();
+            if(!x25519Private) throw new Error("Message uses a V2 key entry but the decryption key has no X25519 private key");
+            if(!senderPubkey) throw new Error("V2 key entry requires the sender public key for keyId verification");
+            const entry: CleEntreeV2 = JSON.parse(encryptedKey);
+            secretKey = await dechiffrerCleSecreteV2(entry, x25519Private, decodeHex(senderPubkey));
+        } else {
+            // Legacy V1 wrap (compat lecture côté récepteur — émetteur désactivé):
+            // conversion Ed→X avec la clé Ed25519 (D-026).
+            let privateKey = decryptionKey.key.private.slice(0, 32);  // The key has the private + public components.
+            secretKey = await decryptEd25519(encryptedKey, privateKey);
+        }
     }
 
     let decipher = await getMgs4Decipher(secretKey, headerBytes);

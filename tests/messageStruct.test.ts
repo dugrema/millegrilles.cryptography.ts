@@ -268,10 +268,12 @@ describe("MilleGrillesMessage constructor validation (#18)", () => {
 });
 
 describe("V2 key entry decryption (D-027 receiver)", () => {
-    // Simulates a KeyMaster-style encrypted response where the cles map value
-    // is a V2 cle_entree JSON entry (wrapped to the recipient's X25519 key)
-    // instead of the legacy base64 Ed→X blob.
-    async function buildV2Response() {
+    // Simulates a KeyMaster-style encrypted response where the recipient key is
+    // a V2 cle_entree entry (wrapped to the recipient's X25519 key) instead of
+    // the legacy base64 Ed→X blob. Current wire format: structured entry in the
+    // `clesV2` map (structfix §3.1). The intermediate dev format (JSON-string
+    // entry inside `cles`) is kept as a compat case.
+    async function buildV2Response(useClesV2Map = true) {
         let senderWrapper = wrapperFromPems(CERTIFICATE_1, MILLEGRILLE_CERT);
         let senderSeed = getRandom(32);
         let senderSigningKey = await newMessageSigningKey(senderSeed, senderWrapper);
@@ -294,27 +296,43 @@ describe("V2 key entry decryption (D-027 receiver)", () => {
         let entry = await chiffrerCleSecreteV2(secret, recipientX.publicKey, senderSeed, []);
 
         let message = new MilleGrillesMessage(1721592075, MessageKind.EncryptedResponse, contenu);
-        message.dechiffrage = {
-            cles: { [recipientSigningKey.publicKey]: JSON.stringify(entry) },
-            format: 'mgs4',
-            nonce: encodeBase64Nopad(cipher.header),
-        };
+        if(useClesV2Map) {
+            // Format actuel: entrée structurée dans la map clesV2.
+            message.dechiffrage = {
+                clesV2: { [recipientSigningKey.publicKey]: entry },
+                format: 'mgs4',
+                nonce: encodeBase64Nopad(cipher.header),
+            };
+        } else {
+            // Format intermédiaire de dev: JSON-string dans la map cles legacy.
+            message.dechiffrage = {
+                cles: { [recipientSigningKey.publicKey]: JSON.stringify(entry) },
+                format: 'mgs4',
+                nonce: encodeBase64Nopad(cipher.header),
+            };
+        }
         await message.sign(senderSigningKey);
 
         return { message, recipientSigningKey, content };
     }
 
-    test('decrypts a V2 key entry with the X25519 private key', async () => {
-        let { message, recipientSigningKey, content } = await buildV2Response();
+    test('decrypts a V2 key entry from the clesV2 map with the X25519 private key', async () => {
+        let { message, recipientSigningKey, content } = await buildV2Response(true);
+        let cleartextContent = await message.getContent(recipientSigningKey);
+        expect(cleartextContent).toStrictEqual(content);
+    });
+
+    test('decrypts a legacy JSON-string V2 entry inside the cles map (compat)', async () => {
+        let { message, recipientSigningKey, content } = await buildV2Response(false);
         let cleartextContent = await message.getContent(recipientSigningKey);
         expect(cleartextContent).toStrictEqual(content);
     });
 
     test('V2 entry without X25519 private key is refused', async () => {
-        let { message, recipientSigningKey } = await buildV2Response();
+        let { message, recipientSigningKey } = await buildV2Response(true);
         // Rebuild the same Ed25519 key (seed = first 32 bytes of the expanded
         // private key) but without the X25519 component — simulates a legacy IDB
-        // entry. The cles lookup still matches (same fingerprint), so decryption
+        // entry. The clesV2 lookup still matches (same fingerprint), so decryption
         // reaches the V2 branch and must refuse for lack of an X25519 private key.
         let legacyKey = await newMessageSigningKey(
             recipientSigningKey.key.private.slice(0, 32),
