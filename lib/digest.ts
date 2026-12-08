@@ -70,9 +70,11 @@ export class WrappedHasher {
     hasher: IHasher | null | undefined;
     digest: string | null | undefined;
 
-    constructor(baseName: string, hashMeta: HashMeta) {
+    // Accepte un objet HashMeta ou un nom d'algorithme (e.g. 'blake2s-256') —
+    // l'ancienne API (avant le refactoring multiformats) passait un nom.
+    constructor(baseName: string, hashMeta: HashMeta | string) {
         this.baseName = baseName;
-        this.hashMeta = hashMeta;
+        this.hashMeta = typeof hashMeta === 'string' ? nameToMeta(hashMeta) : hashMeta;
     }
 
     async init() {
@@ -92,17 +94,21 @@ export class WrappedHasher {
     }
 }
 
-export async function createHasher(hashMeta: HashMeta): Promise<IHasher> {
+export async function createHasher(hashMeta: HashMeta | string): Promise<IHasher> {
     let hasher: IHasher;
-    switch (hashMeta.code) {
-        case 0xb2:  // blake2s-256
+    // Accepte un objet HashMeta ou un nom d'algorithme (e.g. 'blake2s-256').
+    const meta: HashMeta = typeof hashMeta === 'string' ? nameToMeta(hashMeta) : hashMeta;
+    switch (meta.code) {
+        case 0xb2:    // blake2s-256 — multicodec standard
+        case 0xb260:  // blake2s-256 — multihashes v4 (legacy, mode par defaut)
             hasher = await createBLAKE2s();
             break;
-        case 0xb5:  // blake2b-512
+        case 0xb5:    // blake2b-512 — multicodec standard
+        case 0xb240:  // blake2b-512 — multihashes v4 (legacy)
             hasher = await createBLAKE2b();
             break;
         default:
-            throw new Error(`Hash code ${hashMeta.code} is not supported`);
+            throw new Error(`Hash code ${meta.code} is not supported`);
     }
     hasher.init();
     return hasher;
