@@ -7,7 +7,95 @@ The findings referenced below (numbers and `L#` ids) correspond to
 
 ## [Unreleased]
 
-### Removed
+### Key-exchange refactor: Subtle-first with noble fallback (branch `x25519_refact2026`)
+
+Key exchange now supports **X25519, X448, P-384 and P-521**, with a V2 wire format
+wire-compatible with the Rust (`millegrilles_cryptographie`) and Python implementations.
+ML-KEM (512/768/1024) is **parse-only**: hybrid certificate entries are parsed and
+rejected frankly on send (with a log), never silently downgraded — the framework is
+ready for their later implementation, which is out of scope for this release.
+See `docs/migration-notes-2026-key-exchange.md` for consumer call-site rewrites.
+
+#### Removed
+- Declared-but-never-imported packages (Phase 0): `pkijs`, `asn1js`, `pvutils`, `bs58`,
+  `multiformats`, `@peculiar/webcrypto`, `@types/ed2curve`. Asymmetric/key-exchange work
+  now goes exclusively through WebCrypto SubtleCrypto with a `@noble/curves` fallback.
+- `ed2curve`-based Ed25519→X25519 conversion is no longer used; the provider computes
+  Montgomery-form keys natively (Subtle or noble).
+- `libsodium-wrappers` is **kept** for symmetric operations only (ChaCha20Poly1305,
+  MGS4/XChaCha20-Poly1305 secretstream) and `hash-wasm` for blake2s/blake2b. Both are
+  replaceable by `@noble/*` (`@noble/hashes` 2.x ships blake2s/blake2b; `@noble/ciphers`
+  ships ChaCha20/Poly1305) — the migration plan, including the MGS4 secretstream
+  port, is documented in workspace `docs/noble_symmetric_migration.md` for a later
+  release.
+
+#### Added
+- **`lib/cryptoAlgos.ts`** — algorithm metadata shared by all layers: X-Key wire codes
+  (`0x01` x25519 / `0x02` x448 / `0x03` secp384r1 / `0x04` secp521r1, OID 1.2.3.4.7),
+  PQC codes (mlkem-512/768/1024 = `0x01`/`0x02`/`0x03`, OID 1.2.3.4.8), wire key
+  lengths, algorithm inference by length, SEC1 ↔ raw point codecs and
+  `normaliserXKeyInput` (accepts raw key or `{algo, publicKey}`).
+- **`lib/cryptoProvider.ts`** — the Subtle-first / noble-fallback layer. Capability
+  probes are cached; Subtle DER output is verified byte-for-byte against noble before
+  first use; any fallback emits a `console.warn` (never silent). Exposes Ed25519
+  sign/verify and keygen/ECDH for x25519/x448/secp384r1/secp521r1 in raw wire formats.
+  EC shared secret = X coordinate (noble `getSharedSecret(..., false)` point encoding
+  sliced to the coordinate; byte-identical to Subtle `deriveBits`).
+- **`lib/selectionneur.ts`** — V2 key-plan selector mirroring the Rust `chiffrage_cles`
+  and Python `ChiffrageUtils`:
+  - `selectionnerPlan(cert, options)` → `PlanChiffrage` (classical + optional PQC),
+    **fail-closed** (D-029): a certificate without a usable X-Key is an error, with no
+    legacy Ed25519→X25519 fallback.
+  - `MlkemIndisponibleError` when a hybrid plan is requested (PQC send not implemented).
+  - `chiffrerPourPlanAvecRepli(...)` — approved Python precedent (2026-12-11): hybrid
+    unsupported → `console.warn` → classical-only re-wrap. Never silent.
+  - `chiffrerClesV2(...)` → `Record<fingerprint, CleEntreeV2>` where fingerprint is the
+    hex Ed25519 public key.
+- `certificates`: generic X-Key parsing with `getXKey(): XKeyInfo | undefined`
+  (`{algo, publicKey}`, all algorithms, fail-closed on unreadable extensions) and
+  `getPqcKey()` (parse-only). `getX25519EncryptionKey()` is kept as a **deprecated**
+  x25519-only alias.
+- `keymaster`: the V2 registration command builder accepts a certificate **or** an
+  `XKeyInput` (raw key or `{algo, publicKey}`).
+- `MessageSigningKey.getEd25519Seed()` — the 32-byte seed (libsodium 64-byte key
+  `slice(0, 32)`), used to sign V2 registration commands.
+
+#### Changed
+- **Breaking (behaviour)**: `messageStruct.createEncryptedResponse` /
+  `createEncryptedCommand` now emit **V2 only**: a random 32-byte content key (no more
+  CA-derived key), per-recipient wrapping through `selectionneur`, entries in
+  `dechiffrage.clesV2`. Legacy V1 emit is disabled (legacy *read* compatibility is
+  kept, including for the replaced AI Chat / SenseursPassifs components). Recipients
+  whose certificate has no X-Key cause a fail-closed error (D-029). The `DomainSignature`
+  (kind 8) is kept and signed with the V2 random content key; the kind-8 wire structure
+  is unchanged.
+- **Compression is now gzip** (`pako.gzip`, `dechiffrage.compression = 'gz'`). The Rust
+  `dechiffrer` always inflates with `gz_to_vec` and Python dispatches on the field; the
+  old TS `pako.deflate` (zlib) output was rejected by Rust. The TS reader uses
+  `pako.Inflate`, which auto-detects zlib/gzip, so legacy messages still read.
+- `decryptMessageContent`: frank hybrid (ML-KEM) rejection moved **before** the
+  key-presence checks (both the `clesV2` map and the intermediate JSON-string branches),
+  so a hybrid entry is always reported as hybrid, never as "missing key".
+- `cleEntree`: curve-generic wrap/unwrap with `encAlgo` dispatch; `chiffrerCleSecreteV2`
+  accepts `XKeyInput`. keyId/KDF unchanged — Rust vectors remain byte-exact
+  (KDF = blake2s-256(shared ‖ encPub); keyId = Ed25519-sign(blake2s-256("mg-key-" ‖
+  json(domaines) ‖ encPub))).
+- Jest runs in ESM mode (`ts-jest/presets/default-esm` + `node --experimental-vm-modules`)
+  because `@noble/curves` is ESM-only. Consumers bundling the lib are unaffected
+  (rollup output unchanged in format).
+
+#### Tests
+- 18 suites / 190 tests. New: `tests/selectionneur.test.ts` (plan selection, fail-closed,
+  hybrid policy), `tests/interopRust.test.ts` (TS↔Rust both directions against captured
+  fixtures — x25519/x448 decrypt, frank hybrid rejection, TS→Rust decryption of all 5
+  certificate variants via the Rust `decrypt_helper`; auto-skipped when fixtures are
+  absent), `tests/cryptoAlgos.test.ts`, `tests/cryptoProvider.test.ts` (Subtle↔noble
+  parity), `tests/certificatesXKey.test.ts` (OpenSSL-minted certificates with DER
+  extensions), `tests/cleEntreeAlgos.test.ts` (x448/P-384/P-521 round-trips).
+
+### node-forge removal and 2026-11-26 security hardening
+
+#### Removed
 - **`@dugrema/node-forge`**, the private Git-fork dependency, is gone (`package.json`),
   along with the `forgeCsr` and `forgePrivateKey` namespaces (`lib/forgeCsr.ts`,
   `lib/forgePrivateKey.ts`, `lib/forge.d.ts`). This closes `#4` (no audit trail, no
@@ -20,7 +108,7 @@ The findings referenced below (numbers and `L#` ids) correspond to
   issuance helpers with a hard-coded 20-year certificate validity (`#11`) and had no
   caller left in the ecosystem; issue certificates with a real CA instead.
 
-### Added
+#### Added
 - **Encrypted PKCS#8 private keys are now supported** (`#13`). `loadPrivateKeyEd25519`
   decrypts `ENCRYPTED PRIVATE KEY` blocks written by OpenSSL, python-cryptography and the
   old node-forge fork: PBES2 / PBKDF2 (HMAC-SHA1, SHA-256, SHA-384, SHA-512) with
@@ -41,7 +129,7 @@ The findings referenced below (numbers and `L#` ids) correspond to
 - `ed25519.loadSigningKeyFromPems(..., password?)` accepts an optional password so an
   encrypted signing key can be loaded in one call.
 
-### Changed
+#### Changed
 - **Breaking**: `loadPrivateKeyEd25519` is now `async` and returns `Promise<Uint8Array>`.
   Call sites that pass an unencrypted key keep working once they `await`.
 - **Breaking**: `generateCsr` returns `csr` instead of `pem`, and now also returns
@@ -59,7 +147,7 @@ The findings referenced below (numbers and `L#` ids) correspond to
   made every `@peculiar/x509` CSR parse and generate call fail with
   `Cannot get schema for 'CertificationRequestInfo' target`.
 
-### Tests
+#### Tests
 - `tests/privateKey.test.ts`: OpenSSL (AES-256-CBC, HMAC-SHA256, UTF-8 password),
   OpenSSL (AES-128-CBC, PRF field absent → HMAC-SHA1 default), node-forge legacy
   (HMAC-SHA512), wrong password, missing password, truncated DER, 3DES and PBES1
