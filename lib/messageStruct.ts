@@ -5,11 +5,13 @@ import { digest } from './digest';
 import { MessageSigningKey, verifyMessageSignature } from './ed25519';
 import { CertificateWrapper } from './certificates';
 import { getMgs4CipherWithSecret, getMgs4Decipher } from './encryption.mgs4';
-import { decryptEd25519, encryptEd25519, secretFromEd25519 } from './x25519';
+import { decryptEd25519 } from './x25519';
 import { decodeBase64Nopad, decodeHex, encodeBase64Nopad, encodeHex } from './multiencoding';
 import { DomainSignature } from './keymaster';
 import { concatBuffers } from './encryption';
-import { CleEntreeV2, dechiffrerCleSecreteV2 } from './cleEntree';
+import { getRandom } from './random';
+import { CleEntreeV2, TAILLE_CLE_SECRETE, dechiffrerCleSecreteV2, estHybride } from './cleEntree';
+import { chiffrerClesV2 } from './selectionneur';
 
 export enum MessageKind {
     Document = 0,
@@ -29,6 +31,12 @@ export type PreMigration = {};
 
 export type MessageDecryption = {
     cle_id?: string,
+    /**
+     * @deprecated Legacy V1 blobs (fingerprint → multibase `encryptEd25519`).
+     * L'émission V1 est désactivée depuis la modernisation V2 (décision
+     * 2026-12-12, `task.md` §6 Q4) — le champ est conservé pour la **lecture**
+     * des anciens messages. Les émetteurs peuplent `clesV2`.
+     */
     cles?: Record<string, string>,
     /// Structured V2 key entries (structfix §3.1, D-027/D-033): fingerprint
     /// (hex pubkey) -> cle_entree object. The provenance map is the
@@ -217,19 +225,37 @@ async function createSimpleMessage(
     return message
 }
 
+/**
+ * Crée une réponse chiffrée (kind 6) — wrapping V2 par destinataire
+ * (modernisation 2026-12-12, `task.md` §6 Q4 / Phase 3).
+ *
+ * - Clé de contenu: **aléatoire 32 octets** (`key_handling.md` §2 — jamais
+ *   dérivée de la clé CA comme dans le chemin V1 legacy).
+ * - Wrapping par destinataire via `selectionneur.chiffrerClesV2`: extension
+ *   X-Key du certificat (tous algorithmes: x25519/x448/secp384r1/secp521r1);
+ *   les entrées vont dans `dechiffrage.clesV2` (fingerprint → `CleEntreeV2`).
+ * - **Échec fermé (D-029)**: destinataire sans X-Key → erreur (plus de repli
+ *   legacy Ed→X côté émetteur; la compatibilité de **lecture** V1 est
+ *   conservée côté récepteur).
+ * - Destinataire hybride (X-PQC-Key): repli classique-seul **avec
+ *   avertissement** (precedent Python approuvé 2026-12-11) — ML-KEM n'est
+ *   pas implémenté côté TypeScript.
+ */
 export async function createEncryptedResponse(
     signingKey: MessageSigningKey, encryptionKeys: CertificateWrapper[], content: Object, timestamp?: Date
 ): Promise<MilleGrillesMessage> {
 
-    let millegrilleKeyHex = signingKey.certificate.getMillegrillePublicKey();
-    let millegrilleKeyBytes = decodeHex(millegrilleKeyHex);
-    let secret = await secretFromEd25519(millegrilleKeyBytes);
-    let cipher = await getMgs4CipherWithSecret(secret.secret);
+    // Clé de contenu aléatoire (V2) — le chiffteur MGS4 et le wrapping partagent la même clé.
+    let cleSecrete = getRandom(TAILLE_CLE_SECRETE);
+    let cipher = await getMgs4CipherWithSecret(cleSecrete);
 
     // Convert content to binary
     let contentBytes = new TextEncoder().encode(stringify(content));
-    // Compress
-    contentBytes = pako.deflate(contentBytes);
+    // Compress — gzip: le récepteur Rust (`dechiffrer` → `gz_to_vec`) exige
+    // toujours gzip, et le lecteur Python dispatche sur le champ `compression`
+    // ('gz'). pako.Inflate côté TS lit les deux formats (auto-détection), la
+    // compatibilité de lecture avec les anciens messages zlib est conservée.
+    contentBytes = pako.gzip(contentBytes);
 
     // Encrypt content, serialize with base64nopad
     let outputBuffers: (Uint8Array | null)[] = [];
@@ -240,19 +266,16 @@ export async function createEncryptedResponse(
 
     let contentString = encodeBase64Nopad(output);
 
-    let cles: Record<string, string> = {};
-    for(let encryptionKey of encryptionKeys) {
-        let publicKey = encryptionKey.getPublicKey();
-        let publicKeyBytes = decodeHex(publicKey);
-        let encryptedSecret = await encryptEd25519(secret.secret, publicKeyBytes);
-        cles[publicKey] = encryptedSecret;
-    }
+    // Wrapping V2 par destinataire (sélecteur): entrées typiques dans clesV2,
+    // échec fermé si un destinataire n'a pas d'extension X-Key (D-029).
+    let clesV2 = await chiffrerClesV2(cleSecrete, encryptionKeys, signingKey.getEd25519Seed(), []);
 
     // Populate decryption information
     let decryption: MessageDecryption = {
-        cles,
+        clesV2,
         format: 'mgs4',
         nonce: encodeBase64Nopad(cipher.header),
+        compression: 'gz',
     }
 
     if(!timestamp) timestamp = new Date();
@@ -264,14 +287,22 @@ export async function createEncryptedResponse(
     return message;
 }
 
+/**
+ * Crée une commande chiffrée (kind 8) — wrapping V2 par destinataire
+ * (modernisation 2026-12-12, `task.md` §6 Q4 / Phase 3). Mêmes règles que
+ * {@link createEncryptedResponse}: clé de contenu aléatoire, entrées V2 dans
+ * `dechiffrage.clesV2` via le sélecteur, échec fermé sans X-Key (D-029),
+ * repli classique-seul journalisé pour les destinataires hybrides.
+ *
+ * La `DomainSignature` (domaines de la commande) est conservée pour la
+ * structure de fil — elle est signée avec la clé de contenu V2 aléatoire.
+ */
 export async function createEncryptedCommand(
     signingKey: MessageSigningKey, encryptionKeys: CertificateWrapper[], content: Object, routing: Routage, timestamp?: Date
 ): Promise<MilleGrillesMessage> {
-    let millegrilleKeyHex = signingKey.certificate.getMillegrillePublicKey();
-    let millegrilleKeyBytes = decodeHex(millegrilleKeyHex);
-    let secret = await secretFromEd25519(millegrilleKeyBytes);
-    let cipher = await getMgs4CipherWithSecret(secret.secret);
-
+    // Clé de contenu aléatoire (V2) — jamais dérivée de la clé CA (key_handling.md §2).
+    let cleSecrete = getRandom(TAILLE_CLE_SECRETE);
+    let cipher = await getMgs4CipherWithSecret(cleSecrete);
 
     let idmg = signingKey.certificate.certificate.subjectName.getField('O').pop();
 
@@ -288,22 +319,20 @@ export async function createEncryptedCommand(
     let output = concatBuffers(outputBuffers as Uint8Array[]);
     let contentString = encodeBase64Nopad(output);
 
-    let cles: Record<string, string> = {};
-    for(let encryptionKey of encryptionKeys) {
-        let publicKey = encryptionKey.getPublicKey();
-        let publicKeyBytes = decodeHex(publicKey);
-        let encryptedSecret = await encryptEd25519(secret.secret, publicKeyBytes);
-        cles[publicKey] = encryptedSecret;
-    }
+    // Wrapping V2 par destinataire (sélecteur) — domaines de la commande pour
+    // le payload signé du keyId (cohérent avec la DomainSignature ci-dessous).
+    let domaines = routing.domaine ? [routing.domaine] : [];
+    let clesV2 = await chiffrerClesV2(cleSecrete, encryptionKeys, signingKey.getEd25519Seed(), domaines);
 
-    let domainSignature = new DomainSignature(routing.domaine ? [routing.domaine] : [], 1);
-    await domainSignature.sign(secret.secret);
+    let domainSignature = new DomainSignature(domaines, 1);
+    await domainSignature.sign(cleSecrete);
 
     // Populate decryption information
     let decryption: MessageDecryption = {
-        cles,
+        clesV2,
         format: 'mgs4',
         nonce: encodeBase64Nopad(cipher.header),
+        compression: 'gz',
         signature: domainSignature,
     }
 
@@ -333,6 +362,14 @@ async function decryptMessageContent(
     // des entrées que dans clesV2 pour les destinataires avec X-Key.
     const v2Entry = decryption.clesV2?.[pubId];
     if(v2Entry) {
+        // Rejet franc des entrées hybrides (ML-KEM) **avant** toute vérification
+        // de clé: le motif du refus doit être explicite même si le destinataire
+        // ne possède pas de clé classique (décision key_handling.md §7).
+        if(estHybride(v2Entry)) {
+            const msg = `messageStruct: entrée hybride (${v2Entry.pqcEncAlgo}) reçue — le déchiffrement ML-KEM n'est pas implémenté côté TypeScript (rejet franc)`;
+            console.warn(msg);
+            throw new Error(msg);
+        }
         const x25519Private = decryptionKey.getPrivateX25519();
         if(!x25519Private) throw new Error("Message uses a V2 key entry but the decryption key has no X25519 private key");
         if(!senderPubkey) throw new Error("V2 key entry requires the sender public key for keyId verification");
@@ -344,10 +381,15 @@ async function decryptMessageContent(
             // Format intermédiaire de dev (pré-structfix): entrée V2 sérialisée
             // en JSON-string dans la map legacy cles. Conservé pour lire les
             // anciens messages; le fil actuel utilise la map clesV2 (objet).
+            const entry: CleEntreeV2 = JSON.parse(encryptedKey);
+            if(estHybride(entry)) {
+                const msg = `messageStruct: entrée hybride (${entry.pqcEncAlgo}) reçue — le déchiffrement ML-KEM n'est pas implémenté côté TypeScript (rejet franc)`;
+                console.warn(msg);
+                throw new Error(msg);
+            }
             const x25519Private = decryptionKey.getPrivateX25519();
             if(!x25519Private) throw new Error("Message uses a V2 key entry but the decryption key has no X25519 private key");
             if(!senderPubkey) throw new Error("V2 key entry requires the sender public key for keyId verification");
-            const entry: CleEntreeV2 = JSON.parse(encryptedKey);
             secretKey = await dechiffrerCleSecreteV2(entry, x25519Private, decodeHex(senderPubkey));
         } else {
             // Legacy V1 wrap (compat lecture côté récepteur — émetteur désactivé):

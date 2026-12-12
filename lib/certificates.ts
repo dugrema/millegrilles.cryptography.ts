@@ -883,9 +883,13 @@ export async function generateCsr(
     );
     extensions.push(userIdExtension);
   }
-  // Add independent X25519 encryption key extension: [version: 1 byte][x25519_public: 32 bytes]
+  // Add independent X25519 encryption key extension: [algo: 1 byte = 0x01
+  // (x25519, cf. cryptoAlgos.X_KEY_CODES)][x25519_public: 32 bytes]. Le
+  // premier octet était historiquement nommé « version » — la valeur 0x01 est
+  // identique aux deux lectures (compatibilité octet-pour-octet avec le parse
+  // générique X-Key, Phase 1).
   const x25519ExtValue = new Uint8Array(33);
-  x25519ExtValue[0] = 1;  // version
+  x25519ExtValue[0] = 1;  // algo code 0x01 = x25519 (legacy: « version »)
   x25519ExtValue.set(x25519PubBytes, 1);
   extensions.push(new Extension(OID_ENCRYPTION_KEY, false, x25519ExtValue));
 

@@ -12,4 +12,5 @@ export * as keymaster from "./keymaster";
 export * as messageStruct from "./messageStruct";
 export * as multiencoding from "./multiencoding";
 export * as random from "./random";
+export * as selectionneur from "./selectionneur";
 export * as x25519 from "./x25519";

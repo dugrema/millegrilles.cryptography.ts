@@ -92,6 +92,17 @@ export class MessageSigningKey {
     getPrivateX25519(): Uint8Array | undefined {
         return this.x25519PrivateKey;
     }
+
+    /**
+     * Ed25519 seed (32 bytes) — la graine de la clé de signature, c.-à-d. les
+     * 32 premiers octets de la clé privée libsodium étendue (seed‖public).
+     * Utilisée pour signer le `keyId` des entrées V2 (`chiffrerCleSecreteV2`):
+     * le destinataire vérifie la signature contre la pubkey Ed25519 du
+     * certificateur du message (`message.pubkey`).
+     */
+    getEd25519Seed(): Uint8Array {
+        return this.key.private.slice(0, 32);
+    }
 }
 
 export async function newMessageSigningKey(privateKey: Uint8Array, certificate: CertificateWrapper): Promise<MessageSigningKey> {

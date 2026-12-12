@@ -1,7 +1,11 @@
 import "reflect-metadata";
 import stringify from 'json-stable-stringify';
 import pako from 'pako';
-import { loadPrivateKeyEd25519, wrapperFromPems } from '../lib/certificates';
+import { execSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { loadPrivateKeyEd25519, wrapperFromPems, CertificateWrapper } from '../lib/certificates';
 import { generateKeypairEd5519, newMessageSigningKey, newMessageSigningKeyWithX25519 } from '../lib/ed25519';
 import { MessageKind, createRoutedMessage, MilleGrillesMessage, Routage, createResponse, createEncryptedResponse, createEncryptedCommand, parseMessage } from '../lib/messageStruct'
 import { chiffrerCleSecreteV2 } from '../lib/cleEntree';
@@ -10,6 +14,42 @@ import { generateX25519KeyPair } from '../lib/x25519';
 import { getRandom } from '../lib/random';
 import { encodeBase64Nopad } from '../lib/multiencoding';
 import { concatBuffers } from '../lib/encryption';
+
+// ---------------------------------------------------------------------------
+// Destinataire V2 avec extension X-Key (OID 1.2.3.4.7) — émis via openssl.
+// Depuis la modernisation V2 de l'envoi (task.md Phase 3), createEncrypted*
+// est fail-closed (D-029): tout destinataire doit porter une clé X-Key.
+// ---------------------------------------------------------------------------
+
+let recipientFixture: { wrapper: CertificateWrapper; seed: Uint8Array; x25519Private: Uint8Array } | null = null;
+
+async function getRecipientFixture() {
+    if (recipientFixture) return recipientFixture;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-msgstruct-'));
+    try {
+        const leafKey = path.join(tmpDir, 'leaf.key');
+        const leafCsr = path.join(tmpDir, 'leaf.csr');
+        const leafPem = path.join(tmpDir, 'leaf.pem');
+        const extFile = path.join(tmpDir, 'leaf.ext');
+
+        const x = await generateX25519KeyPair();
+        execSync(`openssl genpkey -algorithm ED25519 -out "${leafKey}"`);
+        execSync(`openssl req -new -key "${leafKey}" -out "${leafCsr}" -subj "/CN=recipient-test"`);
+        // X-Key: [algo 0x01 = x25519][pub 32 o] — format canonique (Phase 1).
+        fs.writeFileSync(extFile, `basicConstraints=CA:FALSE\n1.2.3.4.7=DER:01${Buffer.from(x.publicKey).toString('hex')}`);
+        execSync(`openssl x509 -req -in "${leafCsr}" -signkey "${leafKey}" -out "${leafPem}" -days 30 -extfile "${extFile}"`);
+
+        const seed = await loadPrivateKeyEd25519(fs.readFileSync(leafKey, 'utf8'));
+        const wrapper = wrapperFromPems([fs.readFileSync(leafPem, 'utf8')]);
+        wrapper.populateExtensions();
+        expect(wrapper.getXKey()?.algo).toBe('x25519');
+
+        recipientFixture = { wrapper, seed, x25519Private: x.privateKey };
+        return recipientFixture;
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+}
 
 const PRIVATE_KEY = new Uint8Array(Buffer.from('0123456789012345678901234567890123456789012345678901234567890123', 'hex'));
 const CERTIFICATE_1 = [
@@ -123,7 +163,8 @@ test('create encrypted response', async () => {
     let certificateWrapper = wrapperFromPems(CERTIFICATE_1, MILLEGRILLE_CERT)
     let signingKey = await newMessageSigningKey(PRIVATE_KEY, certificateWrapper);
     let content = {value: "DUMMY content", n: 18, b: true, sub: {b: 12, a: "More text"}};
-    let encryptionKeys = [signingKey.certificate]
+    let recipient = await getRecipientFixture();
+    let encryptionKeys = [recipient.wrapper]
     let timestamp = new Date(1721592075000);
     let message = await createEncryptedResponse(signingKey, encryptionKeys, content, timestamp);
 
@@ -136,9 +177,15 @@ test('create encrypted response', async () => {
     expect(message.contenu).toBeTruthy();
     expect(message.certificat).toStrictEqual(CERTIFICATE_1);
 
-    // Decrypt the message
-    let privateKey = await loadPrivateKeyEd25519(PRIVATE_KEY_1);
-    let decryptionKey = await newMessageSigningKey(privateKey, certificateWrapper);
+    // Wrapping V2: entrée typique dans clesV2 (fingerprint du destinataire),
+    // plus de map legacy cles (émission V1 désactivée — Phase 3).
+    let entry = message.dechiffrage!.clesV2?.[recipient.wrapper.getPublicKey()];
+    expect(entry).toBeTruthy();
+    expect(entry!.encAlgo).toBe('x25519');
+    expect(message.dechiffrage!.cles).toBeUndefined();
+
+    // Decrypt the message (clé X25519 indépendante du certificat)
+    let decryptionKey = await newMessageSigningKeyWithX25519(recipient.seed, recipient.wrapper, recipient.x25519Private);
     let cleartextContent = await message.getContent(decryptionKey);
     
     // Compare content to confirm round-trip
@@ -150,7 +197,8 @@ test('create encrypted command', async () => {
     let signingKey = await newMessageSigningKey(PRIVATE_KEY, certificateWrapper);
     let content = {value: "DUMMY content", n: 18, b: true, sub: {b: 12, a: "More text"}};
     let routing: Routage = {domaine: "DUMMY domaine", action: "DUMMY ACTION"};
-    let encryptionKeys = [signingKey.certificate]
+    let recipient = await getRecipientFixture();
+    let encryptionKeys = [recipient.wrapper]
     let timestamp = new Date(1721592075000);
     let message = await createEncryptedCommand(signingKey, encryptionKeys, content, routing, timestamp);
 
@@ -164,13 +212,29 @@ test('create encrypted command', async () => {
     expect(message.contenu).toBeTruthy();
     expect(message.certificat).toStrictEqual(CERTIFICATE_1);
 
+    // Wrapping V2 (Phase 3): clesV2 typique, domaines = domaine de la commande.
+    let entry = message.dechiffrage!.clesV2?.[recipient.wrapper.getPublicKey()];
+    expect(entry).toBeTruthy();
+    expect(entry!.encAlgo).toBe('x25519');
+    expect(entry!.domaines).toStrictEqual(["DUMMY domaine"]);
+
     // Decrypt the message
-    let privateKey = await loadPrivateKeyEd25519(PRIVATE_KEY_1);
-    let decryptionKey = await newMessageSigningKey(privateKey, certificateWrapper);
+    let decryptionKey = await newMessageSigningKeyWithX25519(recipient.seed, recipient.wrapper, recipient.x25519Private);
     let cleartextContent = await message.getContent(decryptionKey);
     
     // Compare content to confirm round-trip
     expect(cleartextContent).toStrictEqual(content);
+});
+
+test('fail-closed: destinataire sans X-Key refusé à l\'émission (D-029)', async () => {
+    let certificateWrapper = wrapperFromPems(CERTIFICATE_1, MILLEGRILLE_CERT);
+    let signingKey = await newMessageSigningKey(PRIVATE_KEY, certificateWrapper);
+    // CERTIFICATE_1 porte aucune extension MilleGrilles — pas de X-Key.
+    // L'émission V2 est fail-closed: plus de repli legacy Ed→X (D-029).
+    await expect(createEncryptedResponse(signingKey, [certificateWrapper], {a: 1}, new Date(1721592075000)))
+        .rejects.toThrow(/X-Key/);
+    await expect(createEncryptedCommand(signingKey, [certificateWrapper], {a: 1}, {domaine: 'd', action: 'a'}, new Date(1721592075000)))
+        .rejects.toThrow(/X-Key/);
 });
 
 test('serialize-deserialize message', async () => {
@@ -217,15 +281,15 @@ test('encrypted response decompression bomb is bounded (#8)', async () => {
     // Highly repetitive payload: compresses to a tiny ciphertext but inflates
     // past the 10 MB cap, exercising the streaming decompression guard.
     let content = { d: 'A'.repeat(11 * 1024 * 1024) };
-    let encryptionKeys = [signingKey.certificate];
+    let recipient = await getRecipientFixture();
+    let encryptionKeys = [recipient.wrapper];
     let timestamp = new Date(1721592075000);
     let message = await createEncryptedResponse(signingKey, encryptionKeys, content, timestamp);
 
     // Ciphertext stays tiny even though the plaintext is >10 MB.
     expect(message.contenu.length).toBeLessThan(1_000_000);
 
-    let privateKey = await loadPrivateKeyEd25519(PRIVATE_KEY_1);
-    let decryptionKey = await newMessageSigningKey(privateKey, certificateWrapper);
+    let decryptionKey = await newMessageSigningKeyWithX25519(recipient.seed, recipient.wrapper, recipient.x25519Private);
     await expect(message.getContent(decryptionKey)).rejects.toThrow(
         "Decompressed content exceeds maximum allowed size",
     );

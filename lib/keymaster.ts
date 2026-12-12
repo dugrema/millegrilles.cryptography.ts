@@ -7,6 +7,7 @@ import { multiencoding } from '.';
 import { decryptEd25519, secretFromEd25519PrivateX25519Peer } from './x25519';
 import { CleEntreeV2, chiffrerCleSecreteV2 } from './cleEntree';
 import { XKeyInput } from './cryptoAlgos';
+import { CertificatAvecExtensions, chiffrerPourPlanAvecRepli, selectionnerPlan } from './selectionneur';
 
 const CURRENT_VERSION = 1;
 
@@ -30,10 +31,15 @@ export type CommandeAjouterCleDomainesV2 = CleEntreeV2;
  *
  * @param cleSecrete 32-byte symmetric (content) key to register.
  * @param domaines Domains the key grants access to (signed payload).
- * @param keymasterXKey KeyMaster certificate X-Key (OID 1.2.3.4.7):
- *        `{algo, publicKey}` (all algorithms — x25519/x448/secp384r1/secp521r1,
- *        cf. `CertificateWrapper.getXKey()`) or a raw key alone (algorithm
- *        inferred from length: 32/56/96/132 bytes).
+ * @param keymaster MaitreDesCles target, in one of three forms:
+ *        - a certificate wrapper (`CertificateWrapper` — preferred): the
+ *          encryption plan is selected from the certificate extensions via
+ *          `selectionneur.selectionnerPlan` (X-Key OID 1.2.3.4.7, any
+ *          algorithm: x25519/x448/secp384r1/secp521r1; X-PQC-Key → hybrid
+ *          plan with logged classical-only fallback, ML-KEM not implemented
+ *          in TS; fail-closed D-029 without X-Key);
+ *        - `{algo, publicKey}` — explicit algorithm + raw wire-format key;
+ *        - a raw key alone (algorithm inferred from length: 32/56/96/132).
  * @param senderEd25519PrivSeed Sender's 32-byte Ed25519 private seed — must
  *        match the certificate signing the command message (KeyMaster verifies
  *        the keyId against the sender certificate Ed25519 public key).
@@ -41,10 +47,16 @@ export type CommandeAjouterCleDomainesV2 = CleEntreeV2;
 export async function construireCommandeAjouterCleDomainesV2(
     cleSecrete: Uint8Array,
     domaines: string[],
-    keymasterXKey: XKeyInput,
+    keymaster: XKeyInput | CertificatAvecExtensions,
     senderEd25519PrivSeed: Uint8Array,
 ): Promise<CommandeAjouterCleDomainesV2> {
-    return await chiffrerCleSecreteV2(cleSecrete, keymasterXKey, senderEd25519PrivSeed, domaines);
+    // Un certificat destinataire est reconnu à son accesseur `getPublicKey()`
+    // (empreinte hex) — ni `Uint8Array` ni `{algo, publicKey}` ne l'ont.
+    if (typeof (keymaster as CertificatAvecExtensions).getPublicKey === 'function') {
+        const plan = selectionnerPlan(keymaster as CertificatAvecExtensions);
+        return await chiffrerPourPlanAvecRepli(cleSecrete, plan, senderEd25519PrivSeed, domaines);
+    }
+    return await chiffrerCleSecreteV2(cleSecrete, keymaster as XKeyInput, senderEd25519PrivSeed, domaines);
 }
 
 export class DomainSignature {
