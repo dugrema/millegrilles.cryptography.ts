@@ -29,6 +29,14 @@ import { decryptPrivateKeyPem, isEncryptedPrivateKeyPem } from "./pkcs8";
 import { MilleGrillesMessage } from "./messageStruct";
 import { verifyMessageSignature } from "./ed25519";
 import { generateX25519KeyPair } from "./x25519";
+import {
+  PqcKeyInfo,
+  XKeyInfo,
+  encAlgoDepuisCode,
+  longueurClePublique,
+  longueurClePubliquePqc,
+  pqcAlgoDepuisCode,
+} from "./cryptoAlgos";
 
 export { isEncryptedPrivateKeyPem };
 
@@ -40,6 +48,7 @@ const OID_USERID = "1.2.3.4.3";
 const OID_ADMIN_GRANTS = "1.2.3.4.4";
 const OID_DOMAIN_GRANTS = "1.2.3.4.5";
 const OID_ENCRYPTION_KEY = "1.2.3.4.7";
+const OID_PQC_ENCRYPTION_KEY = "1.2.3.4.8";
 
 export const OIDS = {
   OID_EXCHANGES,
@@ -49,6 +58,7 @@ export const OIDS = {
   OID_ADMIN_GRANTS,
   OID_DOMAIN_GRANTS,
   OID_ENCRYPTION_KEY,
+  OID_PQC_ENCRYPTION_KEY,
 };
 
 // Clock-skew tolerance when checking certificate validity periods (notBefore /
@@ -230,6 +240,24 @@ export type MilleGrillesCertificateExtensions = {
   commonName?: string;
   adminGrants?: string[];
   domainGrants?: string[];
+  /**
+   * Clé classique de chiffrement (extension X-Key, OID 1.2.3.4.7) — algo +
+   * clé publique brute au format wire (x25519 32 o, x448 56 o, secp384r1
+   * 96 o = X‖Y, secp521r1 132 o = X‖Y). `undefined` pour les certificats
+   * legacy sans extension ou avec un code/longueur inattendu (échec fermé
+   * en aval).
+   */
+  xKey?: XKeyInfo;
+  /**
+   * Clé PQC de chiffrement (extension X-PQC-Key, OID 1.2.3.4.8) — analyse
+   * seule: le chiffrement hybride ML-KEM n'est pas implémenté côté TS.
+   */
+  pqcKey?: PqcKeyInfo;
+  /**
+   * @deprecated Utiliser `xKey` (tous algorithmes). Conservé pour la
+   * compatibilité: clé publique X25519 seule, ou `undefined` si l'extension
+   * X-Key porte un autre algo.
+   */
   /// X25519 public key for encryption (independent key, not derived from Ed25519).
   /// Format: [version: 1 byte][x25519_public: 32 bytes]
   encryptionKeyX25519?: Uint8Array;
@@ -313,10 +341,28 @@ export class CertificateWrapper {
 
   /**
    * Get the independent X25519 public key from the certificate extension.
-   * Returns undefined for legacy certificates (without the extension).
+   * Returns undefined for legacy certificates (without the extension) or when
+   * the X-Key extension carries a different algorithm (use `getXKey()`).
    */
   getX25519EncryptionKey(): Uint8Array | undefined {
     return this.extensions?.encryptionKeyX25519;
+  }
+
+  /**
+   * Clé classique de chiffrement du certificat (extension X-Key, OID
+   * 1.2.3.4.7): algo + clé publique brute. `undefined` si absente ou
+   * illisible (les appelants doivent échouer de façon fermée).
+   */
+  getXKey(): XKeyInfo | undefined {
+    return this.extensions?.xKey;
+  }
+
+  /**
+   * Clé PQC du certificat (extension X-PQC-Key, OID 1.2.3.4.8) — analyse
+   * seule (ML-KEM non implémenté côté TS). `undefined` si absente.
+   */
+  getPqcKey(): PqcKeyInfo | undefined {
+    return this.extensions?.pqcKey;
   }
 }
 
@@ -340,10 +386,10 @@ function extractMillegrillesExtensions(
   const domainGrants = readExtensionListValue(
     certificate.getExtension(OID_DOMAIN_GRANTS),
   );
-  // Parse X25519 encryption key extension: [version: 1 byte][x25519_public: 32 bytes]
-  const encryptionKeyX25519 = readX25519EncryptionKey(
-    certificate.getExtension(OID_ENCRYPTION_KEY),
-  );
+  // Parse X-Key encryption key extension: [algo: 1 byte][raw public key]
+  const xKey = readXKeyExtension(certificate.getExtension(OID_ENCRYPTION_KEY));
+  // Parse X-PQC-Key extension: [algo: 1 byte][raw public key] (analyse seule)
+  const pqcKey = readPqcKeyExtension(certificate.getExtension(OID_PQC_ENCRYPTION_KEY));
 
   // Make availble for times when the certificate is transferred as a proxy (comlink).
   const commonName = certificate.subjectName.getField("CN")[0];
@@ -356,7 +402,10 @@ function extractMillegrillesExtensions(
     adminGrants,
     domainGrants,
     commonName,
-    encryptionKeyX25519,
+    xKey,
+    pqcKey,
+    // Compatibilité: alias X25519 (undefined si l'algo est un autre).
+    encryptionKeyX25519: xKey && xKey.algo === "x25519" ? xKey.publicKey : undefined,
   };
 
   return extensions;
@@ -374,19 +423,41 @@ function readExtensionValue(extension: Extension | null) {
 }
 
 /**
- * Read the X25519 encryption key from a certificate extension.
- * Format: [version: 1 byte][x25519_public: 32 bytes]
+ * Read the X-Key encryption key from a certificate extension.
+ * Format: [algo: 1 byte][raw public key] — algo codes: 0x01 x25519 (32 o),
+ * 0x02 x448 (56 o), 0x03 secp384r1 (96 o = X‖Y), 0x04 secp521r1 (132 o = X‖Y).
  * @param extension
- * @returns X25519 public key bytes (32 bytes) or undefined
+ * @returns XKeyInfo (algo + clé publique brute) or undefined when the
+ *          extension is absent, has an unknown algo code, or a wrong key
+ *          length (fail-closed: callers must treat undefined as "no usable
+ *          classical encryption key").
  */
-function readX25519EncryptionKey(extension: Extension | null): Uint8Array | undefined {
+function readXKeyExtension(extension: Extension | null): XKeyInfo | undefined {
   if (!extension) return undefined;
   const value = new Uint8Array(extension.value);
-  // Expect [version: 1 byte][x25519_public: 32 bytes] = 33 bytes
-  if (value.length === 33 && value[0] === 1) {
-    return value.slice(1);
-  }
-  return undefined;
+  if (value.length < 1) return undefined;
+  const algo = encAlgoDepuisCode(value[0]);
+  if (!algo) return undefined;
+  const expected = longueurClePublique(algo);
+  if (value.length !== 1 + expected) return undefined;
+  return { algo, publicKey: value.slice(1) };
+}
+
+/**
+ * Read the X-PQC-Key (ML-KEM) from a certificate extension.
+ * Format: [algo: 1 byte][raw public key] — 0x01 mlkem-512 (800 o),
+ * 0x02 mlkem-768 (1184 o), 0x03 mlkem-1024 (1568 o). Analyse seule en TS.
+ * @returns PqcKeyInfo or undefined (absente, code inconnu ou longueur erronée).
+ */
+function readPqcKeyExtension(extension: Extension | null): PqcKeyInfo | undefined {
+  if (!extension) return undefined;
+  const value = new Uint8Array(extension.value);
+  if (value.length < 1) return undefined;
+  const algo = pqcAlgoDepuisCode(value[0]);
+  if (!algo) return undefined;
+  const expected = longueurClePubliquePqc(algo);
+  if (value.length !== 1 + expected) return undefined;
+  return { algo, publicKey: value.slice(1) };
 }
 
 export function wrapperFromPems(

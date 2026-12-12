@@ -6,6 +6,7 @@ import { baseDecode } from "./multiencoding";
 import { multiencoding } from '.';
 import { decryptEd25519, secretFromEd25519PrivateX25519Peer } from './x25519';
 import { CleEntreeV2, chiffrerCleSecreteV2 } from './cleEntree';
+import { XKeyInput } from './cryptoAlgos';
 
 const CURRENT_VERSION = 1;
 
@@ -29,8 +30,10 @@ export type CommandeAjouterCleDomainesV2 = CleEntreeV2;
  *
  * @param cleSecrete 32-byte symmetric (content) key to register.
  * @param domaines Domains the key grants access to (signed payload).
- * @param keymasterXPub KeyMaster certificate X-Key public key (32 bytes,
- *        certificate extension OID 1.2.3.4.7 — `getX25519EncryptionKey()`).
+ * @param keymasterXKey KeyMaster certificate X-Key (OID 1.2.3.4.7):
+ *        `{algo, publicKey}` (all algorithms — x25519/x448/secp384r1/secp521r1,
+ *        cf. `CertificateWrapper.getXKey()`) or a raw key alone (algorithm
+ *        inferred from length: 32/56/96/132 bytes).
  * @param senderEd25519PrivSeed Sender's 32-byte Ed25519 private seed — must
  *        match the certificate signing the command message (KeyMaster verifies
  *        the keyId against the sender certificate Ed25519 public key).
@@ -38,10 +41,10 @@ export type CommandeAjouterCleDomainesV2 = CleEntreeV2;
 export async function construireCommandeAjouterCleDomainesV2(
     cleSecrete: Uint8Array,
     domaines: string[],
-    keymasterXPub: Uint8Array,
+    keymasterXKey: XKeyInput,
     senderEd25519PrivSeed: Uint8Array,
 ): Promise<CommandeAjouterCleDomainesV2> {
-    return await chiffrerCleSecreteV2(cleSecrete, keymasterXPub, senderEd25519PrivSeed, domaines);
+    return await chiffrerCleSecreteV2(cleSecrete, keymasterXKey, senderEd25519PrivSeed, domaines);
 }
 
 export class DomainSignature {
