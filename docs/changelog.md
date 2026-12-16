@@ -7,6 +7,71 @@ The findings referenced below (numbers and `L#` ids) correspond to
 
 ## [Unreleased]
 
+### Generic encryption keys (X-Key): policy-based generation + `x25519*` clean break (branch `cryptoupdate2026`)
+
+The independent encryption key carried in the certificate X-Key extension
+(OID 1.2.3.4.7) is no longer x25519-specific. Generation follows a selection
+policy (**P-384 > X448 > X25519**; P-521 supported but never auto-selected —
+explicit opt-in only), prefers **SubtleCrypto** so the private key stays a
+non-extractable `CryptoKey` (`deriveBits` only — "encryption only", cannot be
+exported, structured-cloneable for IndexedDB storage and worker transfer), and
+falls back to `@noble/curves` with raw bytes when Subtle lacks the curve
+(X25519/X448 on Node). Hard-fail if no algorithm is selectable.
+See `docs/migration-notes-2026-generic-encryption.md` for consumer call-site
+rewrites (clean break — existing local sessions are invalidated, re-login
+required).
+
+#### Added
+- **`lib/cryptoProvider.ts`**:
+  - `selectionnerAlgoGeneration(opts?)` — policy P-384 > X448 > X25519 over
+    probed capabilities; `allow: ['secp521r1']` opts in to P-521 (appended
+    last); throws if nothing is selectable (no silent downgrade).
+  - `genererCleChiffrement(algo)` — fresh key per call: non-extractable Subtle
+    `CryptoKey` (`usage: deriveBits`, raw SPKI public key attached) when the
+    backend is subtle, else noble raw private bytes + public key. Result shape
+    `CleChiffrementGeneree {algo, backend, privateKey, publicKey}`.
+  - `calculerSecretPartageAvecCle(clePrivee, clePubliquePair)` — ECDH accepting
+    a `CryptoKey` or raw bytes on either side; cross-algorithm pairs refused
+    (fail-closed).
+  - `algoDepuisCleCryptoKey(cle)` — algorithm inference from a Subtle ECDH key.
+  - `pemClePriveeBrute(algo, privateKey)` — PKCS#8 PEM for exportable (noble)
+    keys only; never succeeds for non-extractable Subtle keys.
+- **`lib/certificates.ts`**: `generateCsr(username, userId?, opts?)` with
+  `opts.cleChiffrement?: 'auto' | EncAlgo` (default `'auto'` = policy). The
+  X-Key extension is written via `construireValeurExtensionXKey` for every
+  algorithm. Result carries a generic `cleChiffrement` field.
+- **`lib/cryptoAlgos.ts`**: `construireValeurExtensionXKey(algo, publicKey)`
+  (wire value `[algo code][raw pub key]`, EC as X‖Y without the 0x04 prefix),
+  `estCleCryptoKey`, `longueurSecretEcdh`.
+- **`lib/ed25519.ts`**: `MessageSigningKey.cleChiffrement` carrier,
+  `getCleChiffrement(algo)` (returns the matching key or undefined),
+  `newMessageSigningKeyWithCle` / `messageSigningKeyFromBytesWithCle`.
+- **`tests/cleChiffrement.test.ts`** — 31 tests: policy matrix, CryptoKey ↔ raw
+  ECDH parity, export refusal, X-Key wire bytes, CSR extension, decrypt dispatch.
+
+#### Changed
+- **`lib/messageStruct.ts`** — `decryptMessageContent` dispatches V2 key
+  entries on `entry.encAlgo` via `dechiffrerCleSecreteV2` (CryptoKey or raw);
+  hybrid (ML-KEM) entries are rejected frankly **before** key checks; missing
+  or cross-algorithm keys produce frank "échec fermé" errors naming the
+  algorithms involved.
+- **Fixed (pre-existing, Subtle path had never actually worked)**:
+  1. detached Subtle method calls (`const fn = subtle.importKey; fn(...)`) lost
+     the `this` brand check → all Subtle calls now go through `.call(subtle, …)`;
+  2. `publiqueNoble` used noble's default **compressed** point where
+     `rawDepuisPointSEC1` requires the uncompressed encoding → EC probes were
+     impossible; now `getPublicKey(seed, false)`. Probe errors are logged under
+     `MG_DEBUG_SONDE=1`.
+
+#### Removed (clean break — no migration, re-login required)
+- `generateCsr` legacy result fields `x25519PrivateKey`, `x25519PrivateKeyPem`,
+  `x25519PublicKey` and the `x25519ToPkcs8Pem` helper.
+- `ed25519` x25519-specific helpers `newMessageSigningKeyWithX25519`,
+  `messageSigningKeyFromBytesWithX25519` and the `MessageSigningKey.x25519PrivateKey`
+  field.
+- `lib/x25519.ts` (legacy keymaster / device key-exchange module) is **kept
+  unchanged** — out of scope for the clean break.
+
 ### Key-exchange refactor: Subtle-first with noble fallback (branch `x25519_refact2026`)
 
 Key exchange now supports **X25519, X448, P-384 and P-521**, with a V2 wire format
