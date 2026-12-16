@@ -6,7 +6,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { loadPrivateKeyEd25519, wrapperFromPems, CertificateWrapper } from '../lib/certificates';
-import { generateKeypairEd5519, newMessageSigningKey, newMessageSigningKeyWithX25519 } from '../lib/ed25519';
+import { generateKeypairEd5519, newMessageSigningKey, newMessageSigningKeyWithCle } from '../lib/ed25519';
 import { MessageKind, createRoutedMessage, MilleGrillesMessage, Routage, createResponse, createEncryptedResponse, createEncryptedCommand, parseMessage } from '../lib/messageStruct'
 import { chiffrerCleSecreteV2 } from '../lib/cleEntree';
 import { getMgs4CipherWithSecret } from '../lib/encryption.mgs4';
@@ -185,7 +185,7 @@ test('create encrypted response', async () => {
     expect(message.dechiffrage!.cles).toBeUndefined();
 
     // Decrypt the message (clé X25519 indépendante du certificat)
-    let decryptionKey = await newMessageSigningKeyWithX25519(recipient.seed, recipient.wrapper, recipient.x25519Private);
+    let decryptionKey = await newMessageSigningKeyWithCle(recipient.seed, recipient.wrapper, {algo: 'x25519', privateKey: recipient.x25519Private});
     let cleartextContent = await message.getContent(decryptionKey);
     
     // Compare content to confirm round-trip
@@ -219,7 +219,7 @@ test('create encrypted command', async () => {
     expect(entry!.domaines).toStrictEqual(["DUMMY domaine"]);
 
     // Decrypt the message
-    let decryptionKey = await newMessageSigningKeyWithX25519(recipient.seed, recipient.wrapper, recipient.x25519Private);
+    let decryptionKey = await newMessageSigningKeyWithCle(recipient.seed, recipient.wrapper, {algo: 'x25519', privateKey: recipient.x25519Private});
     let cleartextContent = await message.getContent(decryptionKey);
     
     // Compare content to confirm round-trip
@@ -289,7 +289,7 @@ test('encrypted response decompression bomb is bounded (#8)', async () => {
     // Ciphertext stays tiny even though the plaintext is >10 MB.
     expect(message.contenu.length).toBeLessThan(1_000_000);
 
-    let decryptionKey = await newMessageSigningKeyWithX25519(recipient.seed, recipient.wrapper, recipient.x25519Private);
+    let decryptionKey = await newMessageSigningKeyWithCle(recipient.seed, recipient.wrapper, {algo: 'x25519', privateKey: recipient.x25519Private});
     await expect(message.getContent(decryptionKey)).rejects.toThrow(
         "Decompressed content exceeds maximum allowed size",
     );
@@ -345,7 +345,7 @@ describe("V2 key entry decryption (D-027 receiver)", () => {
         // Recipient: Ed25519 signing key + independent X25519 private key (as stored in IDB)
         let recipientSeed = getRandom(32);
         let recipientX = await generateX25519KeyPair();
-        let recipientSigningKey = await newMessageSigningKeyWithX25519(recipientSeed, senderWrapper, recipientX.privateKey);
+        let recipientSigningKey = await newMessageSigningKeyWithCle(recipientSeed, senderWrapper, {algo: 'x25519', privateKey: recipientX.privateKey});
 
         // Content key + mgs4 stream (mirrors createEncryptedResponse)
         let content = {value: "V2 content", n: 42};
@@ -392,19 +392,34 @@ describe("V2 key entry decryption (D-027 receiver)", () => {
         expect(cleartextContent).toStrictEqual(content);
     });
 
-    test('V2 entry without X25519 private key is refused', async () => {
+    test('V2 entry without matching decryption key is refused (échec fermé)', async () => {
         let { message, recipientSigningKey } = await buildV2Response(true);
         // Rebuild the same Ed25519 key (seed = first 32 bytes of the expanded
-        // private key) but without the X25519 component — simulates a legacy IDB
-        // entry. The clesV2 lookup still matches (same fingerprint), so decryption
-        // reaches the V2 branch and must refuse for lack of an X25519 private key.
+        // private key) but without the encryption-key component — simulates a
+        // clean-break IDB entry (legacy x25519 fields removed, D-Q2/Q7). The
+        // clesV2 lookup still matches (same fingerprint), so decryption reaches
+        // the V2 branch and must refuse for lack of a matching cleChiffrement.
         let legacyKey = await newMessageSigningKey(
             recipientSigningKey.key.private.slice(0, 32),
             recipientSigningKey.certificate,
         );
         expect(legacyKey.publicKey).toBe(recipientSigningKey.publicKey);
-        expect(legacyKey.x25519PrivateKey).toBeUndefined();
-        await expect(message.getContent(legacyKey)).rejects.toThrow(/no X25519 private key/);
+        expect(legacyKey.cleChiffrement).toBeUndefined();
+        await expect(message.getContent(legacyKey)).rejects.toThrow(/aucune clé de déchiffrement x25519/);
+    });
+
+    test('V2 entry with mismatched-algo key is refused (pas de déchiffrement croisé)', async () => {
+        let { message, recipientSigningKey } = await buildV2Response(true);
+        // Same Ed25519 identity but the stored encryption key declares another
+        // algo than the entry's encAlgo (x25519) — cross-algo decryption must
+        // fail loudly, never silently.
+        let fauxAlgoKey = await newMessageSigningKeyWithCle(
+            recipientSigningKey.key.private.slice(0, 32),
+            recipientSigningKey.certificate,
+            {algo: 'secp384r1', privateKey: getRandom(48)},
+        );
+        expect(fauxAlgoKey.cleChiffrement?.algo).toBe('secp384r1');
+        await expect(message.getContent(fauxAlgoKey)).rejects.toThrow(/aucune clé de déchiffrement x25519/);
     });
 });
 

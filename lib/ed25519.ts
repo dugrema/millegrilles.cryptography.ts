@@ -2,6 +2,7 @@ import _sodium from 'libsodium-wrappers';
 import { getRandom } from './random';
 import { baseEncode, baseDecode, decodeHex, encodeHex } from './multiencoding';
 import { CertificateWrapper, loadPrivateKeyEd25519, splitCertificatePems, wrapperFromPems } from './certificates';
+import { CleChiffrementPrivee, EncAlgo } from './cryptoAlgos';
 
 type Ed25519KeyPair = {public: Uint8Array, private: Uint8Array};
 
@@ -59,14 +60,18 @@ export class MessageSigningKey {
     key: Ed25519KeyPair;
     publicKey: string;
     certificate: CertificateWrapper;
-    // v2 independent X25519 encryption key (for encrypting to other users)
-    x25519PrivateKey?: Uint8Array;
+    /**
+     * Clé de chiffrement V2 indépendante de l'identité Ed25519 — doit
+     * correspondre à l'algorithme de l'extension X-Key du certificat:
+     * `CryptoKey` non-extractable (Subtle) ou octets bruts (repli noble).
+     */
+    cleChiffrement?: CleChiffrementPrivee;
 
-    constructor(key: Ed25519KeyPair, certificate: CertificateWrapper, x25519PrivateKey?: Uint8Array) {
+    constructor(key: Ed25519KeyPair, certificate: CertificateWrapper, cleChiffrement?: CleChiffrementPrivee) {
         this.key = key;
         this.publicKey = encodeHex(key.public);
         this.certificate = certificate;
-        this.x25519PrivateKey = x25519PrivateKey;
+        this.cleChiffrement = cleChiffrement;
     }
 
     async sign(value: Uint8Array) {
@@ -88,9 +93,15 @@ export class MessageSigningKey {
         return this.certificate.pemChain;
     }
 
-    /** Returns the X25519 private key bytes for v2 encryption, or undefined if not available. */
-    getPrivateX25519(): Uint8Array | undefined {
-        return this.x25519PrivateKey;
+    /**
+     * Clé de chiffrement pour un algo donné — `undefined` si absente ou si
+     * l'algo ne correspond pas (**pas de déchiffrement croisé**: l'appelant
+     * doit échouer franchement, jamais réutiliser une clé d'un autre algo).
+     */
+    getCleChiffrement(algo?: EncAlgo): CleChiffrementPrivee | undefined {
+        if (!this.cleChiffrement) return undefined;
+        if (algo && this.cleChiffrement.algo !== algo) return undefined;
+        return this.cleChiffrement;
     }
 
     /**
@@ -110,19 +121,19 @@ export async function newMessageSigningKey(privateKey: Uint8Array, certificate: 
     return new MessageSigningKey(keypair, certificate)
 }
 
-export async function newMessageSigningKeyWithX25519(
-    privateKey: Uint8Array, certificate: CertificateWrapper, x25519PrivateKey: Uint8Array
+export async function newMessageSigningKeyWithCle(
+    privateKey: Uint8Array, certificate: CertificateWrapper, cleChiffrement?: CleChiffrementPrivee
 ): Promise<MessageSigningKey> {
     let keypair = await generateKeypairEd5519(privateKey);
-    return new MessageSigningKey(keypair, certificate, x25519PrivateKey);
+    return new MessageSigningKey(keypair, certificate, cleChiffrement);
 }
 
-export async function messageSigningKeyFromBytesWithX25519(
-    privateKey: Uint8Array, certificate: Array<string>, x25519PrivateKey: Uint8Array | undefined, caPem?: string
+export async function messageSigningKeyFromBytesWithCle(
+    privateKey: Uint8Array, certificate: Array<string>, cleChiffrement?: CleChiffrementPrivee, caPem?: string
 ): Promise<MessageSigningKey> {
     let wrapper = new CertificateWrapper(certificate, caPem);
     let keypair = await generateKeypairEd5519(privateKey);
-    return new MessageSigningKey(keypair, wrapper, x25519PrivateKey);
+    return new MessageSigningKey(keypair, wrapper, cleChiffrement);
 }
 
 export async function loadSigningKeyFromPems(

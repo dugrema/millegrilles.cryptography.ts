@@ -33,6 +33,8 @@ import { x448 } from '@noble/curves/ed448.js';
 import { p384, p521 } from '@noble/curves/nist.js';
 import {
     EncAlgo,
+    encAlgoDepuisNom,
+    estCleCryptoKey,
     estEncAlgoEC,
     longueurClePrivee,
     longueurClePublique,
@@ -58,6 +60,13 @@ function subtleCrypto(): SubtleCrypto | undefined {
     return g.crypto?.subtle;
 }
 
+/**
+ * NB: les méthodes Subtle ont un contrôle de marque (`this` doit être un
+ * `SubtleCrypto`) — les adaptateurs ci-dessous appellent **toujours** via
+ * `.call(subtle, …)`; une fonction détachée lève « Value of "this" must be of
+ * type SubtleCrypto » et ferait échouer toutes les sondes Subtle.
+ */
+
 /** importKey à typage souple (X25519/X448/Ed25519 absents des types DOM). */
 function importerCle(
     format: 'pkcs8' | 'spki' | 'jwk',
@@ -69,33 +78,39 @@ function importerCle(
     const subtle = subtleCrypto();
     if (!subtle) throw new Error('cryptoProvider: SubtleCrypto indisponible');
     const fn = subtle.importKey as unknown as (
-        f: string, d: Uint8Array | JsonWebKey, a: object, e: boolean, u: string[],
+        this: SubtleCrypto, f: string, d: Uint8Array | JsonWebKey, a: object, e: boolean, u: string[],
     ) => Promise<CryptoKey>;
-    return fn(format, data, algorithm, extractable, usages);
+    return fn.call(subtle, format, data, algorithm, extractable, usages);
 }
 
 /** deriveBits à typage souple (idem). */
 function deriverBits(algorithm: object, cle: CryptoKey, bits: number): Promise<ArrayBuffer> {
     const subtle = subtleCrypto();
     if (!subtle) throw new Error('cryptoProvider: SubtleCrypto indisponible');
-    const fn = subtle.deriveBits as unknown as (a: object, k: CryptoKey, l?: number) => Promise<ArrayBuffer>;
-    return fn(algorithm, cle, bits);
+    const fn = subtle.deriveBits as unknown as (
+        this: SubtleCrypto, a: object, k: CryptoKey, l?: number,
+    ) => Promise<ArrayBuffer>;
+    return fn.call(subtle, algorithm, cle, bits);
 }
 
 /** sign à typage souple (Ed25519 absent des types DOM). */
 function signerSubtle(algorithm: object, cle: CryptoKey, message: Uint8Array): Promise<ArrayBuffer> {
     const subtle = subtleCrypto();
     if (!subtle) throw new Error('cryptoProvider: SubtleCrypto indisponible');
-    const fn = subtle.sign as unknown as (a: object, k: CryptoKey, m: Uint8Array) => Promise<ArrayBuffer>;
-    return fn(algorithm, cle, bsOctets(message));
+    const fn = subtle.sign as unknown as (
+        this: SubtleCrypto, a: object, k: CryptoKey, m: Uint8Array,
+    ) => Promise<ArrayBuffer>;
+    return fn.call(subtle, algorithm, cle, bsOctets(message));
 }
 
 /** verify à typage souple (Ed25519 absent des types DOM). */
 function verifierSubtle(algorithm: object, cle: CryptoKey, signature: Uint8Array, message: Uint8Array): Promise<boolean> {
     const subtle = subtleCrypto();
     if (!subtle) throw new Error('cryptoProvider: SubtleCrypto indisponible');
-    const fn = subtle.verify as unknown as (a: object, k: CryptoKey, s: Uint8Array, m: Uint8Array) => Promise<boolean>;
-    return fn(algorithm, cle, bsOctets(signature), bsOctets(message));
+    const fn = subtle.verify as unknown as (
+        this: SubtleCrypto, a: object, k: CryptoKey, s: Uint8Array, m: Uint8Array,
+    ) => Promise<boolean>;
+    return fn.call(subtle, algorithm, cle, bsOctets(signature), bsOctets(message));
 }
 
 // ---------------------------------------------------------------------------
@@ -226,8 +241,10 @@ function publiqueNoble(algo: EncAlgo | 'ed25519', seed: Uint8Array): Uint8Array 
         case 'ed25519': return ed25519.getPublicKey(bsOctets(seed));
         case 'x25519': return x25519.getPublicKey(bsOctets(seed));
         case 'x448': return x448.getPublicKey(bsOctets(seed));
-        case 'secp384r1': return rawDepuisPointSEC1('secp384r1', p384.getPublicKey(bsOctets(seed)));
-        case 'secp521r1': return rawDepuisPointSEC1('secp521r1', p521.getPublicKey(bsOctets(seed)));
+        // `false` = point **décompressé** (0x04‖X‖Y) exigé par rawDepuisPointSEC1
+        // (le défaut noble est compressé — 1 + taille du champ).
+        case 'secp384r1': return rawDepuisPointSEC1('secp384r1', p384.getPublicKey(bsOctets(seed), false));
+        case 'secp521r1': return rawDepuisPointSEC1('secp521r1', p521.getPublicKey(bsOctets(seed), false));
     }
 }
 
@@ -269,7 +286,8 @@ async function sonderSubtle(cap: Capacite): Promise<boolean> {
         const pubKey = await importerCle('spki', pubDer, { name: 'ECDH', namedCurve: nomSubtle }, true, []);
         await deriverBits({ name: 'ECDH', namedCurve: nomSubtle, public: pubKey }, priv, 8 * longueurSecretEcdh(algo));
         return true;
-    } catch {
+    } catch (err) {
+        if (process.env.MG_DEBUG_SONDE) console.error(`sonderSubtle(${cap}) ERREUR:`, err);
         return false;
     }
 }
@@ -335,8 +353,10 @@ async function genererPairSubtle(algo: EncAlgo): Promise<PairEphemere | undefine
         if (estEncAlgoEC(algo)) {
             const nomSubtle = nomSubtleCurve(algo);
             const champ = longueurSecretEcdh(algo); // 48 / 66
-            const kp = (await (subtle.generateKey as unknown as (a: object, e: boolean, u: string[]) => Promise<CryptoKeyPair>)(
-                { name: 'ECDH', namedCurve: nomSubtle }, true, ['deriveBits'],
+            const kp = (await (subtle.generateKey as unknown as (
+                this: SubtleCrypto, a: object, e: boolean, u: string[],
+            ) => Promise<CryptoKeyPair>).call(
+                subtle, { name: 'ECDH', namedCurve: nomSubtle }, true, ['deriveBits'],
             )) as CryptoKeyPair;
             const jwkPriv = (await subtle.exportKey('jwk', kp.privateKey)) as JsonWebKey;
             const jwkPub = (await subtle.exportKey('jwk', kp.publicKey)) as JsonWebKey;
@@ -356,8 +376,10 @@ async function genererPairSubtle(algo: EncAlgo): Promise<PairEphemere | undefine
         }
 
         const nomSubtle = nomSubtleCurve(algo);
-        const kp = (await (subtle.generateKey as unknown as (a: object, e: boolean, u: string[]) => Promise<CryptoKeyPair>)(
-            { name: nomSubtle }, true, ['deriveBits'],
+        const kp = (await (subtle.generateKey as unknown as (
+            this: SubtleCrypto, a: object, e: boolean, u: string[],
+        ) => Promise<CryptoKeyPair>).call(
+            subtle, { name: nomSubtle }, true, ['deriveBits'],
         )) as CryptoKeyPair;
         const pkcs8 = new Uint8Array(await subtle.exportKey('pkcs8', kp.privateKey));
         const spki = new Uint8Array(await subtle.exportKey('spki', kp.publicKey));
@@ -536,4 +558,231 @@ export async function ed25519Verifier(publicKey: Uint8Array, message: Uint8Array
 export function ed25519PubliqueDepuisGraine(seed: Uint8Array): Uint8Array {
     if (seed.length !== 32) throw new Error('cryptoProvider: graine Ed25519 de 32 octets attendue');
     return ed25519.getPublicKey(bsOctets(seed));
+}
+
+// ---------------------------------------------------------------------------
+// Clés de chiffrement persistantes (« encryption only ») — tâche
+// cryptoupdate2026: priorité Subtle (clé privée **non-extractable**, usage
+// `deriveBits` seulement) avec repli noble (octets bruts), échec fermé si
+// aucun algorithme n'est sélectionnable.
+// ---------------------------------------------------------------------------
+
+/**
+ * Ordre de priorité des algorithmes de génération (AGENTS.md
+ * cryptoupdate2026): **P-384 > X448 > X25519**. P-521 doit être supporté mais
+ * n'est **jamais** sélectionné automatiquement — uniquement via `allow`.
+ */
+export const ORDRE_ALGOS_DEFAUT: readonly EncAlgo[] = ['secp384r1', 'x448', 'x25519'];
+
+/** Résultat de la sélection d'un algo de génération: algo + backend prévu. */
+export type SelectionGeneration = {
+    algo: EncAlgo;
+    backend: Backend;
+};
+
+/**
+ * Sélectionne l'algorithme de la clé de chiffrement à générer, selon la
+ * politique de priorité (défaut: P-384 > X448 > X25519; P-521 explicitement
+ * via `allow` uniquement). L'ordre des algorithmes prime; le backend est
+ * Subtle si la sonde réussit, sinon noble (repli « as required » — la clé est
+ * alors brute en mémoire JS, accepté pour les algo de repli).
+ *
+ * @throws Error si `allow` est vide ou contient un algo inconnu — **échec
+ *         fermé**, jamais de repli silencieux vers un algo hors politique.
+ */
+export async function selectionnerAlgoGeneration(
+    options: { allow?: EncAlgo[] } = {},
+): Promise<SelectionGeneration> {
+    const ordre = options.allow ?? ORDRE_ALGOS_DEFAUT;
+    if (ordre.length === 0) {
+        throw new Error('cryptoProvider: sélection impossible — aucun algorithme autorisé (allow vide)');
+    }
+    for (const algo of ordre) {
+        if (!encAlgoDepuisNom(algo)) {
+            throw new Error(`cryptoProvider: algorithme inconnu "${algo}" dans allow — échec fermé`);
+        }
+        const backend = await backendPour(algo as Capacite);
+        return { algo, backend };
+    }
+    // Inatteignable (ordre non vide vérifié ci-dessus).
+    throw new Error('cryptoProvider: sélection impossible — aucun algorithme sélectionnable');
+}
+
+/** Paire de clés de chiffrement générée (formats « persistants »). */
+export type CleChiffrementGeneree = {
+    algo: EncAlgo;
+    /** Clé privée: `CryptoKey` non-extractable (Subtle, `deriveBits`
+     *  seulement — impossible à exporter) ou octets bruts wire (repli noble). */
+    privateKey: CryptoKey | Uint8Array;
+    /** Clé publique brute (format wire: EC = X‖Y sans préfixe 0x04). */
+    publicKey: Uint8Array;
+    /** Backend effectif (`subtle` = clé non-extractable, `noble` = brute). */
+    backend: Backend;
+};
+
+/** Algo classique d'une `CryptoKey` ECDH (d'après `namedCurve`); `undefined` si autre. */
+export function algoDepuisCleCryptoKey(cle: CryptoKey): EncAlgo | undefined {
+    const nom = (cle.algorithm as { namedCurve?: string }).namedCurve;
+    switch (nom) {
+        case 'P-384': return 'secp384r1';
+        case 'P-521': return 'secp521r1';
+        case 'X25519': return 'x25519';
+        case 'X448': return 'x448';
+        default: return undefined;
+    }
+}
+
+function decJwk(s: string): Uint8Array {
+    return Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+}
+
+function paddJwk(b: Uint8Array, champ: number): Uint8Array {
+    if (b.length === champ) return b;
+    if (b.length > champ) throw new Error(`cryptoProvider: JWK trop long (${b.length} > ${champ})`);
+    const out = new Uint8Array(champ);
+    out.set(b, champ - b.length);
+    return out;
+}
+
+/**
+ * Génération Subtle d'une paire « encryption only »: la clé privée est
+ * **non-extractable** (`extractable: false`, usage `deriveBits` uniquement).
+ * La paire est générée extractable le temps d'extraire les formats bruts,
+ * puis la clé privée est ré-importée non-extractable et le tampon brut
+ * zéroïsé (meilleur effort — JS ne garantit pas l'effacement).
+ * Renvoie `undefined` si Subtle est indisponible/échoue.
+ */
+async function genererPairSubtleNonExtractable(
+    algo: EncAlgo,
+): Promise<{ privateKey: CryptoKey; publicKey: Uint8Array } | undefined> {
+    const subtle = subtleCrypto();
+    if (!subtle) return undefined;
+
+    const nomSubtle = nomSubtleCurve(algo);
+    try {
+        const kp = (await (subtle.generateKey as unknown as (
+            this: SubtleCrypto, a: object, e: boolean, u: string[],
+        ) => Promise<CryptoKeyPair>).call(
+            subtle, { name: 'ECDH', namedCurve: nomSubtle }, true, ['deriveBits'],
+        )) as CryptoKeyPair;
+
+        let privRaw: Uint8Array;
+        let pubRaw: Uint8Array;
+        if (estEncAlgoEC(algo)) {
+            const champ = longueurSecretEcdh(algo); // 48 / 66
+            const jwkPriv = (await subtle.exportKey('jwk', kp.privateKey)) as JsonWebKey;
+            const jwkPub = (await subtle.exportKey('jwk', kp.publicKey)) as JsonWebKey;
+            if (!jwkPriv.d || !jwkPub.x || !jwkPub.y) return undefined;
+            privRaw = paddJwk(decJwk(jwkPriv.d), champ);
+            pubRaw = concatBuffersLocal([paddJwk(decJwk(jwkPub.x), champ), paddJwk(decJwk(jwkPub.y), champ)]);
+        } else {
+            const pkcs8 = new Uint8Array(await subtle.exportKey('pkcs8', kp.privateKey));
+            const spki = new Uint8Array(await subtle.exportKey('spki', kp.publicKey));
+            const privAtt = longueurClePrivee(algo);
+            const pubAtt = longueurClePublique(algo);
+            privRaw = pkcs8.slice(pkcs8.length - privAtt);
+            pubRaw = spki.slice(spki.length - pubAtt);
+        }
+        validerLongueurs(algo, privRaw, pubRaw);
+
+        // Ré-import non-extractable: la clé retournée ne peut pas être exportée.
+        const privDer = estEncAlgoEC(algo) ? pkcs8Ec(algo, privRaw) : pkcs8Brut(algo, privRaw);
+        const priv = await importerCle(
+            'pkcs8', privDer, { name: 'ECDH', namedCurve: nomSubtle }, false, ['deriveBits'],
+        );
+        if (priv.extractable) {
+            throw new Error('cryptoProvider: clé privée ré-importée extractable — inattendu');
+        }
+        privRaw.fill(0); // zéroïsation au meilleur effort du tampon brut temporaire
+        return { privateKey: priv, publicKey: pubRaw };
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Génère une clé de chiffrement **persistante** pour `algo` (paire fraîche —
+ * aucune réutilisation, décision D-Q3): Subtle non-extractable si la sonde
+ * réussit et que la génération aboutit, sinon repli noble (octets bruts —
+ * la clé est alors en clair en mémoire, repli accepté « as required »).
+ * @throws Error si les deux backends échouent — **échec fermé**, jamais de
+ *         downgrade silencieux ni d'algorithme différent.
+ */
+export async function genererCleChiffrement(algo: EncAlgo): Promise<CleChiffrementGeneree> {
+    const backend = await backendPour(algo as Capacite);
+    if (backend === 'subtle') {
+        const pair = await genererPairSubtleNonExtractable(algo);
+        if (pair) {
+            return { algo, privateKey: pair.privateKey, publicKey: pair.publicKey, backend: 'subtle' };
+        }
+        console.warn(`cryptoProvider: génération Subtle indisponible pour ${algo}, repli noble`);
+    }
+    let pair: PairEphemere;
+    try {
+        pair = genererPairNoble(algo);
+    } catch (err) {
+        throw new Error(`cryptoProvider: échec de génération noble pour ${algo} — aucun algorithme sélectionnable (échec fermé): ${err}`);
+    }
+    validerLongueurs(algo, pair.secretKey, pair.publicKey);
+    return { algo, privateKey: pair.secretKey, publicKey: pair.publicKey, backend: 'noble' };
+}
+
+/**
+ * ECDH avec une clé privée « au choix »: `CryptoKey` non-extractable (Subtle —
+ * `deriveBits` avec la clé publique pair importée) ou octets bruts (chemin
+ * existant, Subtle ou noble). La courbe de la `CryptoKey` doit correspondre à
+ * `algo` — **refus du déchiffrement croisé** (échec fermé).
+ */
+export async function calculerSecretPartageAvecCle(
+    algo: EncAlgo,
+    privateKey: CryptoKey | Uint8Array,
+    peerPublicKey: Uint8Array,
+): Promise<Uint8Array> {
+    if (!estCleCryptoKey(privateKey)) {
+        return await calculerSecretPartage(algo, privateKey, peerPublicKey);
+    }
+    if (privateKey.type !== 'private') {
+        throw new Error(`cryptoProvider: clé CryptoKey de type ${privateKey.type} au lieu de private`);
+    }
+    const algoCle = algoDepuisCleCryptoKey(privateKey);
+    if (algoCle !== algo) {
+        throw new Error(
+            `cryptoProvider: clé CryptoKey ${algoCle ?? 'inconnue'} ≠ algo ${algo} — refus de déchiffrement croisé`,
+        );
+    }
+    const attente = longueurSecretEcdh(algo);
+    const nomSubtle = nomSubtleCurve(algo);
+    const pubDer = estEncAlgoEC(algo)
+        ? spkiEc(algo, pointSEC1Uncompressed(algo, peerPublicKey))
+        : spkiBrut(algo, peerPublicKey);
+    const pub = await importerCle('spki', pubDer, { name: 'ECDH', namedCurve: nomSubtle }, true, []);
+    const bits = await deriverBits({ name: 'ECDH', namedCurve: nomSubtle, public: pub }, privateKey, 8 * attente);
+    const secret = new Uint8Array(bits);
+    if (secret.length !== attente) {
+        throw new Error(`cryptoProvider: secret ECDH CryptoKey ${algo} de ${secret.length} octets au lieu de ${attente}`);
+    }
+    return secret;
+}
+
+/**
+ * PEM PKCS#8 d'une clé privée **brute** (repli noble) — pour stockage/export
+ * applicatif. Une `CryptoKey` non-extractable ne peut PAS être exportée:
+ * erreur franche dans ce cas (l'appelant omet le PEM pour les clés Subtle).
+ * @throws Error si la clé est une CryptoKey ou si la longueur est invalide.
+ */
+export function pemClePriveeBrute(algo: EncAlgo, privateKey: Uint8Array): string {
+    if (estCleCryptoKey(privateKey)) {
+        throw new Error('cryptoProvider: une clé CryptoKey (non-extractable) ne peut pas être exportée en PEM');
+    }
+    const privAtt = longueurClePrivee(algo);
+    if (privateKey.length !== privAtt) {
+        throw new Error(`cryptoProvider: clé privée ${algo} de ${privateKey.length} octets au lieu de ${privAtt}`);
+    }
+    const der = estEncAlgoEC(algo) ? pkcs8Ec(algo, privateKey) : pkcs8Brut(algo, privateKey);
+    let b64 = '';
+    for (let i = 0; i < der.length; i += 0x8000) {
+        b64 += String.fromCharCode(...der.slice(i, i + 0x8000));
+    }
+    const body = btoa(b64).replace(/(.{64})/g, '$1\n');
+    return `-----BEGIN PRIVATE KEY-----\n${body}-----END PRIVATE KEY-----\n`;
 }

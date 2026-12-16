@@ -27,7 +27,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { loadPrivateKeyEd25519, splitCertificatePems, wrapperFromPems, CertificateWrapper } from '../lib/certificates';
-import { newMessageSigningKey, newMessageSigningKeyWithX25519 } from '../lib/ed25519';
+import { newMessageSigningKey, newMessageSigningKeyWithCle } from '../lib/ed25519';
 import { createEncryptedResponse, parseMessage } from '../lib/messageStruct';
 import { XKeyInfo } from '../lib/cryptoAlgos';
 import { x25519 } from '@noble/curves/ed25519.js';
@@ -160,7 +160,7 @@ describeInterop('interop — messages Rust/Python déchiffrés par TS (conformit
         const v = await chargerVariante('admin_x25519');
         const brut = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'responses/admin_x25519.json'), 'utf8'));
         const message = parseMessage(JSON.stringify(brut));
-        const cle = await newMessageSigningKeyWithX25519(v.ed25519Seed, v.wrapper, v.xPriv!);
+        const cle = await newMessageSigningKeyWithCle(v.ed25519Seed, v.wrapper, v.xPriv ? {algo: v.wrapper.getXKey()!.algo, privateKey: v.xPriv} : undefined);
         const contenu = await message.getContent(cle);
         expect(contenu).toBeTruthy();
     }, 30000);
@@ -169,7 +169,7 @@ describeInterop('interop — messages Rust/Python déchiffrés par TS (conformit
         const v = await chargerVariante('x448_classique');
         const brut = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'responses/x448_classique.json'), 'utf8'));
         const message = parseMessage(JSON.stringify(brut));
-        const cle = await newMessageSigningKeyWithX25519(v.ed25519Seed, v.wrapper, v.xPriv!);
+        const cle = await newMessageSigningKeyWithCle(v.ed25519Seed, v.wrapper, v.xPriv ? {algo: v.wrapper.getXKey()!.algo, privateKey: v.xPriv} : undefined);
         const contenu = await message.getContent(cle);
         expect(contenu).toBeTruthy();
     }, 30000);
@@ -178,7 +178,7 @@ describeInterop('interop — messages Rust/Python déchiffrés par TS (conformit
         const v = await chargerVariante('x448_classique');
         const brut = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'python_to_rust_x448_classique.json'), 'utf8'));
         const message = parseMessage(JSON.stringify(brut));
-        const cle = await newMessageSigningKeyWithX25519(v.ed25519Seed, v.wrapper, v.xPriv!);
+        const cle = await newMessageSigningKeyWithCle(v.ed25519Seed, v.wrapper, v.xPriv ? {algo: v.wrapper.getXKey()!.algo, privateKey: v.xPriv} : undefined);
         const contenu: any = await message.getContent(cle);
         // Le script Python met un marqueur dans le payload.
         expect(contenu.ok).toBe(true);

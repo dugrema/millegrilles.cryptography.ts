@@ -28,11 +28,20 @@ import {
 import { decryptPrivateKeyPem, isEncryptedPrivateKeyPem } from "./pkcs8";
 import { MilleGrillesMessage } from "./messageStruct";
 import { verifyMessageSignature } from "./ed25519";
-import { generateX25519KeyPair } from "./x25519";
 import {
+  CleChiffrementGeneree,
+  genererCleChiffrement,
+  pemClePriveeBrute,
+  selectionnerAlgoGeneration,
+} from "./cryptoProvider";
+import {
+  EncAlgo,
   PqcKeyInfo,
   XKeyInfo,
+  construireValeurExtensionXKey,
   encAlgoDepuisCode,
+  encAlgoDepuisNom,
+  estCleCryptoKey,
   longueurClePublique,
   longueurClePubliquePqc,
   pqcAlgoDepuisCode,
@@ -649,31 +658,6 @@ export function savePrivateKeyEd25519(
   return pemList.join("\n");
 }
 
-/**
- * Encode a raw X25519 private key (32 bytes) as an unencrypted PKCS#8 PEM.
- * X25519 OID: 1.3.101.110 (RFC 8410).
- */
-function x25519ToPkcs8Pem(key: Uint8Array): string {
-  if (key.length != 32)
-    throw new Error("The X25519 private key must be 32 bytes in length");
-
-  const algorithm = new AlgorithmIdentifier({
-    algorithm: "1.3.101.110",  // X25519 OID
-  });
-
-  const curvePrivateKey = new OctetString(key.length);
-  const privView = new Uint8Array(curvePrivateKey.buffer);
-  privView.set(key);
-
-  const pkcs8 = new PrivateKeyInfoPkcs8({
-    privateKeyAlgorithm: algorithm,
-    privateKey: new PrivateKeyPkcs8(AsnConvert.serialize(curvePrivateKey)),
-  });
-  const keyBase64 = encodeBase64(new Uint8Array(AsnConvert.serialize(pkcs8)));
-
-  return [KEY_BEGIN, keyBase64, KEY_END].join("\n");
-}
-
 export class CertificateCache {
   maxSize: number;
   cacheContent: {
@@ -836,26 +820,52 @@ export class CertificateStore {
   }
 }
 
+export type GenerateCsrOptions = {
+  /**
+   * Algorithme de la clé de chiffrement (extension X-Key, OID 1.2.3.4.7).
+   * Défaut `'auto'` = politique de priorité **P-384 > X448 > X25519**
+   * (P-521 supporté mais jamais sélectionné automatiquement — explicit only).
+   * Backend préféré: SubtleCrypto (clé privée non-extractable, « encryption
+   * only »), repli noble (octets bruts), échec fermé si rien n'est
+   * sélectionnable.
+   */
+  cleChiffrement?: "auto" | EncAlgo;
+};
+
 export type GenerateCsrResult = {
   csr: string;
   privateKeyPem: string;
   privateKey: Uint8Array;
   publicKey: Uint8Array;
   keys: CryptoKeyPair;
-  /// X25519 keypair for encryption (independent from Ed25519 identity key).
-  x25519PrivateKey: Uint8Array;
-  x25519PrivateKeyPem: string;
-  x25519PublicKey: Uint8Array;
+  /**
+   * Clé de chiffrement indépendante de l'identité Ed25519 (extension X-Key).
+   * Fraîche à chaque appel — aucune réutilisation ni transfert (décision
+   * D-Q3): les clés de chiffrement sont éphémères, utilisées pour le
+   * transfert de données pendant la session.
+   *
+   * `privateKey` est un `CryptoKey` **non-extractable** (Subtle, usage
+   * `deriveBits` seulement — impossible à exporter) lorsque le backend Subtle
+   * est disponible, sinon des octets bruts (repli noble). `privateKeyPem`
+   * n'est présent que pour les clés brutes exportables — jamais pour une
+   * clé Subtle non-extractable.
+   */
+  cleChiffrement: CleChiffrementGeneree & { privateKeyPem?: string };
 };
 
 /**
  * Generate a new Ed25519 keypair and a certificate signing request for it.
  * @param username Subject common name (CN).
  * @param userId Optional MilleGrilles user id, added as a custom extension.
+ * @param opts Optional — `cleChiffrement`: algorithme de la clé de chiffrement
+ * (défaut `'auto'`: priorité P-384 > X448 > X25519, P-521 en explicite).
+ * @throws Error si aucun algorithme de chiffrement n'est sélectionnable
+ * (échec fermé — pas de repli silencieux vers x25519 ni le format legacy).
  */
 export async function generateCsr(
   username: string,
   userId?: string,
+  opts?: GenerateCsrOptions,
 ): Promise<GenerateCsrResult> {
   // Generate new Ed25519 keypair (identity/signing)
   const keys = await crypto.subtle.generateKey("Ed25519", true, [
@@ -863,11 +873,26 @@ export async function generateCsr(
     "verify",
   ]);
 
-  // Generate independent X25519 keypair (encryption only, not derived from Ed25519)
-  const x25519Keypair = await generateX25519KeyPair();
-  const x25519PrivBytes = x25519Keypair.privateKey;  // libsodium crypto_kx returns Uint8Array
-  const x25519PubBytes = x25519Keypair.publicKey;    // 32 bytes raw
-  const x25519PrivateKeyPem = x25519ToPkcs8Pem(x25519PrivBytes);
+  // Clé de chiffrement indépendante — fraîche à chaque appel (D-Q3). Politique
+  // de priorité: P-384 > X448 > X25519 (P-521: explicite uniquement); Subtle
+  // préféré (clé privée non-extractable, « encryption only »), repli noble,
+  // échec fermé si rien n'est sélectionnable.
+  let algo: EncAlgo;
+  if (!opts?.cleChiffrement || opts.cleChiffrement === "auto") {
+    algo = (await selectionnerAlgoGeneration()).algo;
+  } else {
+    const explicite = encAlgoDepuisNom(opts.cleChiffrement);
+    if (!explicite) {
+      throw new Error(
+        `generateCsr: algorithme de chiffrement inconnu "${opts.cleChiffrement}" — échec fermé`,
+      );
+    }
+    algo = explicite;
+  }
+  const cleChiffrement = await genererCleChiffrement(algo);
+  const cleChiffrementPem = estCleCryptoKey(cleChiffrement.privateKey)
+    ? undefined  // jamais exporter une clé Subtle non-extractable
+    : pemClePriveeBrute(cleChiffrement.algo, cleChiffrement.privateKey);
 
   // Add extensions including userId when provided.
   let extensions: Array<Extension> = [
@@ -883,15 +908,15 @@ export async function generateCsr(
     );
     extensions.push(userIdExtension);
   }
-  // Add independent X25519 encryption key extension: [algo: 1 byte = 0x01
-  // (x25519, cf. cryptoAlgos.X_KEY_CODES)][x25519_public: 32 bytes]. Le
-  // premier octet était historiquement nommé « version » — la valeur 0x01 est
-  // identique aux deux lectures (compatibilité octet-pour-octet avec le parse
-  // générique X-Key, Phase 1).
-  const x25519ExtValue = new Uint8Array(33);
-  x25519ExtValue[0] = 1;  // algo code 0x01 = x25519 (legacy: « version »)
-  x25519ExtValue.set(x25519PubBytes, 1);
-  extensions.push(new Extension(OID_ENCRYPTION_KEY, false, x25519ExtValue));
+  // Clé de chiffrement indépendante: extension X-Key générique
+  // [algo: 1 octet][clé publique brute wire] (cf. cryptoAlgos —
+  // construireValeurExtensionXKey; le premier octet était historiquement
+  // nommé « version » — 0x01 est identique aux deux lectures).
+  const xKeyExtValue = construireValeurExtensionXKey(
+    cleChiffrement.algo,
+    cleChiffrement.publicKey,
+  );
+  extensions.push(new Extension(OID_ENCRYPTION_KEY, false, xKeyExtValue as Uint8Array<ArrayBuffer>));
 
   // Generate new CSR
   const csr = await Pkcs10CertificateRequestGenerator.create({
@@ -916,9 +941,7 @@ export async function generateCsr(
     privateKey: extractEd25519Seed(pkcs8Der),
     publicKey,
     keys,
-    x25519PrivateKey: x25519PrivBytes,
-    x25519PrivateKeyPem,
-    x25519PublicKey: x25519PubBytes,
+    cleChiffrement: { ...cleChiffrement, privateKeyPem: cleChiffrementPem },
   };
 }
 

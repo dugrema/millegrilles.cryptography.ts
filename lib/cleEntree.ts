@@ -37,11 +37,13 @@ import {
     EncAlgo,
     XKeyInput,
     encAlgoDepuisNom,
+    estCleCryptoKey,
     longueurClePrivee,
     normaliserXKeyInput,
 } from './cryptoAlgos';
 import {
     calculerSecretPartage,
+    calculerSecretPartageAvecCle,
     ed25519Signer,
     ed25519Verifier,
     genererPairEphemere,
@@ -198,15 +200,18 @@ export async function chiffrerCleSecreteV2(
 /**
  * Decrypt a classical V2 entry with the recipient's private key.
  * The algorithm is taken from `entry.encAlgo`; `recipientXPriv` must be the
- * matching raw private key (seed 32/56 o for x25519/x448, scalar 48/66 o for
- * secp384r1/secp521r1).
+ * matching private key in one of two forms:
+ * - `CryptoKey` non-extractable (Subtle ECDH, `deriveBits` only — curve
+ *   validated against `entry.encAlgo`, cross-algo decryption refused);
+ * - raw private key (seed 32/56 o for x25519/x448, scalar 48/66 o for
+ *   secp384r1/secp521r1).
  *
  * Hybrid entries (ML-KEM) are **refused explicitly** (error + log) — never
  * silently dropped (decision 2026-12-11, key_handling.md §7).
  */
 export async function dechiffrerCleSecreteV2(
     entry: CleEntreeV2,
-    recipientXPriv: Uint8Array,
+    recipientXPriv: CryptoKey | Uint8Array,
     senderEd25519Pub: Uint8Array,
 ): Promise<Uint8Array> {
     if (entry.version !== CLE_ENTREE_VERSION) throw new Error('cleEntree: version d\'entree de cle inattendue');
@@ -219,11 +224,13 @@ export async function dechiffrerCleSecreteV2(
     const algo = encAlgoDepuisNom(entry.encAlgo);
     if (!algo) throw new Error('cleEntree: algorithme ephemere inconnu');
 
-    const privAtt = longueurClePrivee(algo);
-    if (recipientXPriv.length !== privAtt) {
-        throw new Error(
-            `cleEntree: clé privée ${algo} de ${recipientXPriv.length} octets au lieu de ${privAtt}`,
-        );
+    if (!estCleCryptoKey(recipientXPriv)) {
+        const privAtt = longueurClePrivee(algo);
+        if (recipientXPriv.length !== privAtt) {
+            throw new Error(
+                `cleEntree: clé privée ${algo} de ${recipientXPriv.length} octets au lieu de ${privAtt}`,
+            );
+        }
     }
 
     const ephPubRaw = decodeBase64Url(entry.encPub);
@@ -236,7 +243,9 @@ export async function dechiffrerCleSecreteV2(
     if (nonce.length !== TAILLE_NONCE) throw new Error('cleEntree: taille nonce invalide (12 octets attendus)');
 
     // 2. ECDH + KDF (key only — nonce is random, used as-is from entry, D-004).
-    const shared = await calculerSecretPartage(algo, recipientXPriv, ephPubRaw);
+    //    CryptoKey (non-extractable) ou octets bruts — le curve-matching est
+    //    validé par calculerSecretPartageAvecCle (refus du déchiffrement croisé).
+    const shared = await calculerSecretPartageAvecCle(algo, recipientXPriv, ephPubRaw);
     const key = await kdfClassique(shared, ephPubRaw);
 
     // 3. Decrypt.

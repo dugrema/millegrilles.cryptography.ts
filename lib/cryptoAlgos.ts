@@ -26,6 +26,24 @@ export type XKeyInfo = {
     publicKey: Uint8Array;
 };
 
+/**
+ * Clé privée de chiffrement d'un destinataire V2 — forme « au choix »:
+ * - `CryptoKey` non-extractable (ECDH, `deriveBits` seulement) lorsque le
+ *   backend Subtle est disponible — la clé ne peut pas être exportée
+ *   (usage « encryption only », décision tâche cryptoupdate2026 D-Q1);
+ * - `Uint8Array` brut (seed/scalaire wire) en repli noble — la clé est alors
+ *   nécessairement présente en clair en mémoire JS.
+ */
+export type CleChiffrementPrivee = {
+    algo: EncAlgo;
+    privateKey: CryptoKey | Uint8Array;
+};
+
+/** Vrai si la valeur est une `CryptoKey` (détection runtime, Node inclus). */
+export function estCleCryptoKey(v: unknown): v is CryptoKey {
+    return typeof CryptoKey !== 'undefined' && v instanceof CryptoKey;
+}
+
 /** Clé PQC de certificat: algo + clé publique brute (représentation interne
  *  FIPS 203, pas de DER SPKI). */
 export type PqcKeyInfo = {
@@ -105,6 +123,27 @@ export function encAlgoDepuisCode(code: number): EncAlgo | undefined {
 /** Algo classique depuis son nom sur le fil (`encAlgo`); `undefined` si inconnu. */
 export function encAlgoDepuisNom(nom: string): EncAlgo | undefined {
     return (X_KEY_NAMES as string[]).includes(nom) ? (nom as EncAlgo) : undefined;
+}
+
+/**
+ * Valeur de l'extension X-Key (OID 1.2.3.4.7): `[algo: 1 octet][clé publique
+ * brute wire]` — miroir du parse générique (`readXKey`) et du writer Rust
+ * `cle_x::construire_valeur_extension_x_key`. Codes: 0x01 x25519 (32 o),
+ * 0x02 x448 (56 o), 0x03 secp384r1 (96 o = X‖Y), 0x04 secp521r1 (132 o).
+ * @throws Error si la clé publique a une longueur invalide pour l'algo.
+ */
+export function construireValeurExtensionXKey(algo: EncAlgo, publicKey: Uint8Array): Uint8Array {
+    const attendu = PUB_LENGTHS[algo];
+    if (!attendu) throw new Error(`cryptoAlgos: algo inconnu ${(algo as string)}`);
+    if (publicKey.length !== attendu) {
+        throw new Error(
+            `cryptoAlgos: clé ${algo} de ${publicKey.length} octets au lieu de ${attendu}`,
+        );
+    }
+    const valeur = new Uint8Array(1 + attendu);
+    valeur[0] = X_KEY_CODES[algo];
+    valeur.set(publicKey, 1);
+    return valeur;
 }
 
 /** Code d'extension (1 octet) d'un algo PQC. */

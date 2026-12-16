@@ -12,6 +12,7 @@ import { concatBuffers } from './encryption';
 import { getRandom } from './random';
 import { CleEntreeV2, TAILLE_CLE_SECRETE, dechiffrerCleSecreteV2, estHybride } from './cleEntree';
 import { chiffrerClesV2 } from './selectionneur';
+import { encAlgoDepuisNom } from './cryptoAlgos';
 
 export enum MessageKind {
     Document = 0,
@@ -347,6 +348,28 @@ export async function createEncryptedCommand(
     return message;
 }
 
+/**
+ * Déchiffre une entrée V2 classique avec la clé de chiffrement du destinataire
+ * **dont l'algo correspond** à `entry.encAlgo` (déchiffrement croisé refusé —
+ * échec fermé). La clé peut être un `CryptoKey` non-extractable (Subtle) ou
+ * des octets bruts (repli noble).
+ */
+async function dechiffrerEntreeV2(
+    entry: CleEntreeV2, decryptionKey: MessageSigningKey, pubId: string, senderPubkey?: string,
+): Promise<Uint8Array> {
+    const algo = encAlgoDepuisNom(entry.encAlgo);
+    if(!algo) throw new Error(`messageStruct: algorithme d'entrée V2 inconnu (${entry.encAlgo})`);
+    const cle = decryptionKey.getCleChiffrement(algo);
+    if(!cle) {
+        throw new Error(
+            `messageStruct: entrée V2 (${entry.encAlgo}) pour ${pubId.slice(0, 16)}… mais aucune clé de déchiffrement ${algo} ` +
+            `(${decryptionKey.cleChiffrement ? `clé disponible: ${decryptionKey.cleChiffrement.algo}` : 'aucune clé de chiffrement'}) — échec fermé`,
+        );
+    }
+    if(!senderPubkey) throw new Error("V2 key entry requires the sender public key for keyId verification");
+    return await dechiffrerCleSecreteV2(entry, cle.privateKey, decodeHex(senderPubkey));
+}
+
 async function decryptMessageContent(
     decryptionKey: MessageSigningKey, kind: MessageKind, decryption: MessageDecryption, content: string, compressed?: boolean,
     senderPubkey?: string,
@@ -370,10 +393,7 @@ async function decryptMessageContent(
             console.warn(msg);
             throw new Error(msg);
         }
-        const x25519Private = decryptionKey.getPrivateX25519();
-        if(!x25519Private) throw new Error("Message uses a V2 key entry but the decryption key has no X25519 private key");
-        if(!senderPubkey) throw new Error("V2 key entry requires the sender public key for keyId verification");
-        secretKey = await dechiffrerCleSecreteV2(v2Entry, x25519Private, decodeHex(senderPubkey));
+        secretKey = await dechiffrerEntreeV2(v2Entry, decryptionKey, pubId, senderPubkey);
     } else {
         const encryptedKey = decryption.cles?.[pubId];
         if(!encryptedKey) throw new Error("No matching key found to decrypt message");
@@ -387,10 +407,7 @@ async function decryptMessageContent(
                 console.warn(msg);
                 throw new Error(msg);
             }
-            const x25519Private = decryptionKey.getPrivateX25519();
-            if(!x25519Private) throw new Error("Message uses a V2 key entry but the decryption key has no X25519 private key");
-            if(!senderPubkey) throw new Error("V2 key entry requires the sender public key for keyId verification");
-            secretKey = await dechiffrerCleSecreteV2(entry, x25519Private, decodeHex(senderPubkey));
+            secretKey = await dechiffrerEntreeV2(entry, decryptionKey, pubId, senderPubkey);
         } else {
             // Legacy V1 wrap (compat lecture côté récepteur — émetteur désactivé):
             // conversion Ed→X avec la clé Ed25519 (D-026).
